@@ -2611,7 +2611,7 @@ export default function InventoryClient({
     };
 
     try {
-      await createPurchaseOrder({
+      const created = await createPurchaseOrder({
         po_number: poNum,
         supplier_id: matchedSup?.id,
         inventory_item_code: code,
@@ -2620,6 +2620,10 @@ export default function InventoryClient({
         status: 'PENDING_APPROVAL',
         created_by: authUser.id,
       });
+      if (created?.delivery_token) {
+        newPO.delivery_token = created.delivery_token;
+        newPO.deliveryToken = created.delivery_token;
+      }
     } catch (dbErr) {
       console.warn('Supabase PO insert fallback to session store:', dbErr);
     } finally {
@@ -3607,14 +3611,13 @@ export default function InventoryClient({
                 <th scope="col" className="py-3.5 px-4 lg:px-5 font-bold">إجمالي المخزون</th>
                 <th scope="col" className="py-3.5 px-4 lg:px-5 font-bold">الحد الأدنى</th>
                 <th scope="col" className="py-3.5 px-4 lg:px-5 font-bold">مدة التوريد</th>
-                <th scope="col" className="py-3.5 px-4 lg:px-5 font-bold">الإجراء</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/5">
               {isLoadingInventory && inventoryItems.length === 0 ? (
                 <>
                   <tr>
-                    <td colSpan={8} className="py-6 px-4 text-center">
+                    <td colSpan={7} className="py-6 px-4 text-center">
                       <div className="inline-flex items-center gap-2.5 text-sm font-bold text-white/90 bg-white/10 border border-white/20 px-4 py-2 rounded-xl">
                         <Loader2 className="w-4 h-4 animate-spin text-teal-300 shrink-0" />
                         <span>
@@ -3742,30 +3745,6 @@ export default function InventoryClient({
                         ) : (
                           <span className="text-white/40">—</span>
                         )}
-                      </td>
-                      <td className="py-3.5 px-4 lg:px-5">
-                        <div className="flex flex-col items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleOpenPO(item, orderCalc.needsOrder ? orderCalc.suggestedCartons : undefined)}
-                            disabled={!orderCalc.needsOrder && !isCritical}
-                            className={`backdrop-blur-md border text-white text-xs font-bold px-4 py-2 rounded-xl transition-all cursor-pointer active:scale-95 flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed ${
-                              isCritical
-                                ? 'bg-rose-500/20 hover:bg-rose-500/30 border-rose-400/50'
-                                : orderCalc.needsOrder
-                                ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50'
-                                : 'bg-white/10 hover:bg-white/20 border-white/25'
-                            }`}
-                          >
-                            <ArrowUpRight className="w-3.5 h-3.5" />
-                            <span>إصدار أمر شراء</span>
-                          </button>
-                          {pendingPOs > 0 && (
-                            <span className="text-[10px] text-white/60">
-                              {toEnglishDigits(pendingPOs)} أمر شراء بانتظار الاستلام
-                            </span>
-                          )}
-                        </div>
                       </td>
                     </tr>
                   );

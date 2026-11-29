@@ -26,6 +26,7 @@ import {
   SupplierItemRecord,
   fetchPurchaseOrders,
   createPurchaseOrder,
+  createConsolidatedPurchaseOrder,
   updatePurchaseOrderStatus,
   updatePurchaseOrderDetails,
   deletePurchaseOrder,
@@ -80,8 +81,19 @@ import {
   Bell,
   Upload,
   CreditCard,
-  ClipboardCheck
+  ClipboardCheck,
+  Link2,
+  MessageSquare,
+  Camera
 } from 'lucide-react';
+import {
+  ArrivalPhotoPreviewModal,
+  type ArrivalProofPreviewData,
+  isPOArrived,
+  buildDriverDeliveryUrl,
+  buildSupplierWhatsAppMessage,
+  formatArrivalTimestampEnglish,
+} from '@/components/procurement/DeliveryProofModal';
 
 // Helper to ensure all digits are strictly English / Western (0-9)
 const toEnglishDigits = (str: string | number): string => {
@@ -293,6 +305,92 @@ export default function SuppliersClient({
   const [poToDelete, setPoToDelete] = useState<PurchaseOrder | null>(null);
   const [isDeletingPO, setIsDeletingPO] = useState<boolean>(false);
   const [poToComplete, setPoToComplete] = useState<PurchaseOrder | null>(null);
+  const [arrivalProofPreview, setArrivalProofPreview] = useState<ArrivalProofPreviewData | null>(null);
+
+  const ensurePOPersistedForDelivery = async (po: PurchaseOrder) => {
+    try {
+      const matchedSup = suppliers.find(
+        (s) =>
+          (po.supplier_id && s.id === po.supplier_id) ||
+          (po.supplierId && s.id === po.supplierId) ||
+          s.name_ar === po.supplierName ||
+          s.name_en === po.supplierName
+      );
+      await fetch('/api/delivery/ensure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          po_number: po.id,
+          supplier_id: matchedSup?.id || po.supplier_id || po.supplierId || null,
+          supplier_name: po.supplierName || null,
+          inventory_item_code: po.itemId || null,
+          quantity: po.quantity || 1,
+          total_cost: po.totalCost || 0,
+          status: po.status || 'PENDING_APPROVAL',
+          delivery_token: po.delivery_token || po.deliveryToken || po.id,
+        }),
+      });
+    } catch {
+      // Best-effort persist; do not block clipboard action
+    }
+  };
+
+  // Auto-persist PO to Supabase whenever PO Details modal is opened
+  useEffect(() => {
+    if (selectedPO?.id) {
+      void ensurePOPersistedForDelivery(selectedPO);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedPO?.id]);
+
+  const handleCopyDriverLink = async (poOrToken?: PurchaseOrder | string | null) => {
+    const poObj = typeof poOrToken === 'object' && poOrToken !== null ? poOrToken : null;
+    const poNumber = poObj ? poObj.id : String(poOrToken || '').trim();
+    if (!poNumber) {
+      setErrorToast('لا يوجد رابط سائق مسجل لهذا الأمر بعد.');
+      setTimeout(() => setErrorToast(null), 3500);
+      return;
+    }
+    if (poObj) {
+      void ensurePOPersistedForDelivery(poObj);
+    }
+    try {
+      await navigator.clipboard.writeText(buildDriverDeliveryUrl(poNumber));
+      setToastMessage('تم نسخ رابط السائق بنجاح');
+      setTimeout(() => setToastMessage(null), 3500);
+    } catch {
+      setErrorToast('تعذر النسخ التلقائي إلى الحافظة.');
+      setTimeout(() => setErrorToast(null), 3500);
+    }
+  };
+
+  const handleCopySupplierWhatsApp = async (po: PurchaseOrder) => {
+    if (!po?.id) {
+      setErrorToast('لا يوجد رابط سائق مسجل لهذا الأمر بعد.');
+      setTimeout(() => setErrorToast(null), 3500);
+      return;
+    }
+    void ensurePOPersistedForDelivery(po);
+    try {
+      await navigator.clipboard.writeText(buildSupplierWhatsAppMessage(po.id, po.id));
+      setToastMessage('تم نسخ رسالة الواتساب للمورد بنجاح');
+      setTimeout(() => setToastMessage(null), 3500);
+    } catch {
+      setErrorToast('تعذر النسخ التلقائي إلى الحافظة.');
+      setTimeout(() => setErrorToast(null), 3500);
+    }
+  };
+
+  const handleOpenPODetailsAtArrivalProof = (po: PurchaseOrder) => {
+    setSelectedPO(po);
+    setIsEditingPO(false);
+    setTimeout(() => {
+      document.getElementById('po-driver-arrival-proof')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    }, 120);
+  };
   const [isCompletingPO, setIsCompletingPO] = useState<boolean>(false);
 
   // PO Partial Quantity & Payment Scheduling State
@@ -327,14 +425,19 @@ export default function SuppliersClient({
   const [supPayDueDate, setSupPayDueDate] = useState<string>('');
   const [isSavingSupplierPayment, setIsSavingSupplierPayment] = useState<boolean>(false);
 
-  // Create Purchase Order Modal State (طلب توريد مع ملخص الاتفاق و 3 طرق دفع)
+  // Create Purchase Order Modal State (Multi-Item Consolidated PO + 3 Payment Methods)
+  interface OrderItemDraft {
+    rowId: string;
+    itemCode: string;
+    unitMode: 'cartons' | 'units';
+    cartons: number;
+    units: number;
+    unitPriceStr: string;
+  }
   const [isCreatePOModalOpen, setIsCreatePOModalOpen] = useState<boolean>(false);
   const [createPOSupplierId, setCreatePOSupplierId] = useState<string>('');
   const [createPOSupplierName, setCreatePOSupplierName] = useState<string>('');
-  const [createPOItemCode, setCreatePOItemCode] = useState<string>('P1');
-  const [createPOItemName, setCreatePOItemName] = useState<string>('');
-  const [createPOQuantityUnits, setCreatePOQuantityUnits] = useState<number>(2500);
-  const [createPOUnitPriceStr, setCreatePOUnitPriceStr] = useState<string>('0.45');
+  const [orderItems, setOrderItems] = useState<OrderItemDraft[]>([]);
   const [createPONotes, setCreatePONotes] = useState<string>('');
   const [createPOPaymentType, setCreatePOPaymentType] = useState<
     'full_payment' | 'deposit_and_balance' | 'full_credit'
@@ -977,10 +1080,16 @@ export default function SuppliersClient({
 
     setCreatePOSupplierId(resolvedSupplierId);
     setCreatePOSupplierName(resolvedSupplierName);
-    setCreatePOItemCode(resolvedItemCode);
-    setCreatePOItemName(resolvedItemName);
-    setCreatePOQuantityUnits(defaultUnits);
-    setCreatePOUnitPriceStr(String(unitCost));
+    setOrderItems([
+      {
+        rowId: `row-${Date.now()}-0`,
+        itemCode: resolvedItemCode,
+        unitMode: uPerCarton > 1 ? 'cartons' : 'units',
+        cartons: defaultCartons,
+        units: defaultUnits,
+        unitPriceStr: String(unitCost),
+      },
+    ]);
     setCreatePONotes('');
     setCreatePOPaymentType('full_payment');
     setCreatePOFullPaidNow(true);
@@ -998,6 +1107,70 @@ export default function SuppliersClient({
     setIsCreatePOModalOpen(true);
   };
 
+  const getUnitsPerCartonForCode = (code: string): number => {
+    const upper = String(code || '').trim().toUpperCase();
+    const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === upper);
+    if (inv?.units_per_carton != null && Number(inv.units_per_carton) > 0) {
+      return Number(inv.units_per_carton);
+    }
+    return CARTON_SIZES[upper] || 1;
+  };
+
+  const getSuggestedPriceForSupplierItem = (supId: string, itemCode: string): number => {
+    const upper = String(itemCode || '').trim().toUpperCase();
+    const linked = allSupplierItems.find(
+      (si) => si.supplier_id === supId && (si.inventory_item_code || '').toUpperCase() === upper
+    );
+    if (linked?.price != null && Number(linked.price) > 0) {
+      return Number(linked.price);
+    }
+    const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === upper);
+    if (inv?.cost_per_unit != null && Number(inv.cost_per_unit) > 0) {
+      return Number(inv.cost_per_unit);
+    }
+    return 0.45;
+  };
+
+  const syncPaymentDraftsToGrandTotal = (nextTotal: number) => {
+    const parsedDep = parseFloat(
+      String(createPODepositAmountStr)
+        .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+        .trim()
+    );
+    const validDep = !isNaN(parsedDep) && parsedDep >= 0 ? parsedDep : 0;
+    if (createPOCreditInstallments.length === 1) {
+      setCreatePOCreditInstallments([
+        { ...createPOCreditInstallments[0], amount: String(nextTotal) },
+      ]);
+    }
+    if (createPOBalanceInstallments.length === 1) {
+      const rem = Math.max(0, Number((nextTotal - validDep).toFixed(2)));
+      setCreatePOBalanceInstallments([
+        { ...createPOBalanceInstallments[0], amount: String(rem) },
+      ]);
+    }
+  };
+
+  const handleOpenNewConsolidatedPO = () => {
+    const defaultSup = suppliers[0];
+    const defaultSupId = defaultSup?.id || '';
+    const defaultSupName = defaultSup?.name_ar || defaultSup?.name || 'المورد المعتمد';
+    const firstLinked = allSupplierItems.find((si) => si.supplier_id === defaultSupId);
+    const firstCode =
+      firstLinked?.inventory_item_code || availableItems[0]?.item_code || 'P1';
+    const firstInv = availableItems.find(
+      (i) => (i.item_code || '').toUpperCase() === firstCode.toUpperCase()
+    );
+    const firstPrice = getSuggestedPriceForSupplierItem(defaultSupId, firstCode);
+    handleQuickOrder(
+      defaultSupName,
+      firstInv?.item_name_ar || firstCode,
+      firstPrice,
+      defaultSupId,
+      firstCode
+    );
+  };
+
   const handleSubmitCreatePOModal = async (e: React.FormEvent) => {
     e.preventDefault();
     const authUser = getAuthenticatedPOUser(session, lang);
@@ -1007,18 +1180,55 @@ export default function SuppliersClient({
     }
     if (isSubmittingQuickOrder) return;
 
-    const unitCost = parseFloat(
-      String(createPOUnitPriceStr)
-        .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-        .trim()
-    );
-    const quantity = Math.max(1, Math.round(Number(createPOQuantityUnits) || 0));
-    if (isNaN(unitCost) || unitCost <= 0 || quantity <= 0) {
-      showError('يرجى إدخال الكمية وسعر التوريد بشكل صحيح.');
+    if (!createPOSupplierId) {
+      showError('يرجى اختيار المورد المعتمد أولاً.');
       return;
     }
 
-    const totalCost = Number((quantity * unitCost).toFixed(2));
+    if (orderItems.length === 0) {
+      showError('يرجى إضافة صنف واحد على الأقل إلى أمر الشراء.');
+      return;
+    }
+
+    const preparedItems: Array<{
+      item_code: string;
+      item_name: string;
+      quantity: number;
+      cartons: number;
+      unit_price: number;
+      subtotal: number;
+    }> = [];
+
+    for (let idx = 0; idx < orderItems.length; idx++) {
+      const row = orderItems[idx];
+      const code = String(row.itemCode || '').trim().toUpperCase();
+      const qty = Math.max(0, Math.round(Number(row.units) || 0));
+      const unitPrice = parseFloat(
+        String(row.unitPriceStr)
+          .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+          .trim()
+      );
+      if (!code || qty <= 0 || isNaN(unitPrice) || unitPrice <= 0) {
+        showError(`يرجى التحقق من الصنف والكمية والسعر في البند رقم (${idx + 1}).`);
+        return;
+      }
+      const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === code);
+      const uPerCarton = getUnitsPerCartonForCode(code);
+      const cartons = Math.max(1, Math.round(qty / uPerCarton));
+      const subtotal = Number((qty * unitPrice).toFixed(2));
+      preparedItems.push({
+        item_code: code,
+        item_name: inv?.item_name_ar || code,
+        quantity: qty,
+        cartons,
+        unit_price: unitPrice,
+        subtotal,
+      });
+    }
+
+    const totalCost = Number(
+      preparedItems.reduce((sum, it) => sum + it.subtotal, 0).toFixed(2)
+    );
     const todayStr = new Date().toISOString().split('T')[0];
 
     // Validate selected payment method and explicit due dates
@@ -1071,17 +1281,16 @@ export default function SuppliersClient({
       const poNum = `PO-${Math.floor(1000 + Math.random() * 9000)}`;
       const cleanNotes = createPONotes.trim() || null;
 
-      // 1. Insert Purchase Order into public.purchase_orders with notes and payment_type
-      const createdFromDB = await createPurchaseOrder({
+      // 1. Insert Consolidated Multi-Item Purchase Order under ONE po_number & ONE delivery_token
+      const createdFromDB = await createConsolidatedPurchaseOrder({
         po_number: poNum,
         supplier_id: createPOSupplierId || undefined,
-        inventory_item_code: createPOItemCode,
-        quantity,
-        total_cost: totalCost,
+        items: preparedItems,
         status: 'PENDING_APPROVAL',
         created_by: authUser.id,
         notes: cleanNotes,
         payment_type: createPOPaymentType,
+        delivery_token: poNum,
       });
 
       const createdPO: PurchaseOrder = {
@@ -1090,7 +1299,16 @@ export default function SuppliersClient({
         createdById: authUser.id,
         notes: cleanNotes,
         payment_type: createPOPaymentType,
-        items: [{ itemId: createPOItemCode, itemName: createPOItemName, quantity }],
+        delivery_token: poNum,
+        deliveryToken: poNum,
+        items: preparedItems.map((it) => ({
+          itemId: it.item_code,
+          itemName: it.item_name,
+          quantity: it.quantity,
+          cartons: it.cartons,
+          unitPrice: it.unit_price,
+          subtotal: it.subtotal,
+        })),
       };
       addPurchaseOrderToSession(createdPO);
 
@@ -1737,6 +1955,7 @@ export default function SuppliersClient({
   const filteredActivePOs = useMemo(() => {
     return activePOs.filter(po => {
       if (activeStatusFilter === 'ALL') return true;
+      if (activeStatusFilter === 'ARRIVED') return isPOArrived(po);
       return po.status === activeStatusFilter;
     });
   }, [activePOs, activeStatusFilter]);
@@ -1818,6 +2037,16 @@ export default function SuppliersClient({
               <Bell className="w-4 h-4 text-amber-300" />
             )}
             <span>{lang === 'en' ? 'Check Reminders Now' : 'فحص التذكيرات الآن'}</span>
+          </button>
+
+          {/* Create Consolidated Multi-Item PO Button */}
+          <button
+            type="button"
+            onClick={handleOpenNewConsolidatedPO}
+            className="bg-gradient-to-r from-teal-600 to-emerald-500 hover:from-teal-500 hover:to-emerald-400 border border-teal-300/45 active:scale-95 text-white font-extrabold px-5 py-2.5 rounded-xl transition-all text-sm flex items-center gap-2 cursor-pointer shadow-[0_0_20px_rgba(16,185,129,0.28)]"
+          >
+            <Send className="w-4 h-4" />
+            <span>{lang === 'en' ? 'Create Purchase Order' : 'إنشاء أمر شراء جديد'}</span>
           </button>
 
           {/* Add Supplier Button */}
@@ -2051,6 +2280,7 @@ export default function SuppliersClient({
               { id: 'PENDING_APPROVAL', label: lang === 'en' ? 'Pending' : 'بانتظار الموافقة', count: activePOs.filter(p => p.status === 'PENDING_APPROVAL').length },
               { id: 'SENT', label: lang === 'en' ? 'Sent' : 'تم الإرسال', count: activePOs.filter(p => p.status === 'SENT').length },
               { id: 'IN_TRANSIT', label: lang === 'en' ? 'In Transit' : 'جاري التوصيل', count: activePOs.filter(p => p.status === 'IN_TRANSIT').length },
+              { id: 'ARRIVED', label: lang === 'en' ? 'Arrived' : 'وصل المستودع', count: activePOs.filter(p => isPOArrived(p)).length },
             ].map(tab => (
               <button
                 key={tab.id}
@@ -2132,9 +2362,11 @@ export default function SuppliersClient({
                             </div>
                           </td>
 
-                          {/* Item Name */}
+                          {/* Item Name (Consolidated Multi-Item Display) */}
                           <td className="px-4 py-3.5 font-bold text-white text-center">
-                            {po.itemName}
+                            {Array.isArray(po.items) && po.items.length > 1
+                              ? `${po.items[0].itemName} + ${po.items[1].itemName} (${toEnglishDigits(po.items.length)} أصناف)`
+                              : po.itemName}
                           </td>
 
                           {/* Supplier Name */}
@@ -2174,14 +2406,17 @@ export default function SuppliersClient({
                           {/* Status */}
                           <td className="px-4 py-3.5 text-center">
                             <div className="flex items-center justify-center">
-                              {po.status === 'PENDING_APPROVAL' && (
+                              {isPOArrived(po) ? (
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-extrabold bg-emerald-500/25 border border-emerald-300/50 text-emerald-100 shadow-sm">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" />
+                                  <span>{lang === 'en' ? 'Arrived at Warehouse' : 'وصل المستودع'}</span>
+                                </span>
+                              ) : po.status === 'PENDING_APPROVAL' ? (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-rose-500/20 border border-rose-400/30 text-rose-200">
                                   <Clock className="w-3.5 h-3.5 text-rose-200 animate-pulse" />
                                   <span>{lang === 'en' ? 'Pending Approval' : 'بانتظار الموافقة'}</span>
                                 </span>
-                              )}
-
-                              {po.status === 'SENT' && (
+                              ) : po.status === 'SENT' ? (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-teal-600/15 border border-teal-300/30 text-teal-100">
                                   <motion.div
                                     animate={{ y: [0, -3, 0] }}
@@ -2191,27 +2426,49 @@ export default function SuppliersClient({
                                   </motion.div>
                                   <span>{lang === 'en' ? 'Email Dispatched' : 'تم إرسال الإيميل'}</span>
                                 </span>
-                              )}
-
-                              {po.status === 'IN_TRANSIT' && (
+                              ) : po.status === 'IN_TRANSIT' ? (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-amber-500/15 border border-amber-500/30 text-amber-200">
                                   <Loader2 className="w-3.5 h-3.5 text-amber-200 animate-spin" />
                                   <span>{lang === 'en' ? 'In Transit' : 'جاري التوصيل'}</span>
                                 </span>
-                              )}
-
-                              {po.status === 'APPROVED' && (
+                              ) : po.status === 'APPROVED' ? (
                                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-teal-600/15 border border-teal-300/30 text-teal-100">
                                   <BadgeCheck className="w-3.5 h-3.5 text-white" />
                                   <span>{lang === 'en' ? 'Approved' : 'معتمد'}</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white/10 border border-white/20 text-white/85">
+                                  <span>{po.status}</span>
                                 </span>
                               )}
                             </div>
                           </td>
 
-                          {/* Action Quick Button: Details Only */}
+                          {/* Action Quick Buttons: Driver Link / Arrival Photo + Details */}
                           <td className="px-4 py-3.5 text-center">
-                            <div className="flex items-center justify-center">
+                            <div className="flex flex-wrap items-center justify-center gap-1.5">
+                              {(po.arrival_photo_url || po.arrivalPhotoUrl || po.arrived_at || po.arrivedAt) ? (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenPODetailsAtArrivalProof(po)}
+                                  className="inline-flex items-center gap-1.5 text-xs font-extrabold text-emerald-100 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/45 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer shadow-sm"
+                                  title="معاينة صورة وصول الشحنة"
+                                >
+                                  <Camera className="w-3.5 h-3.5 text-amber-200" />
+                                  <span>صورة السائق</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => void handleCopyDriverLink(po)}
+                                  className="inline-flex items-center gap-1.5 text-xs font-bold text-sky-100 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 px-2.5 py-1.5 rounded-xl transition-all cursor-pointer"
+                                  title="نسخ رابط إثبات الوصول للسائق"
+                                >
+                                  <Link2 className="w-3.5 h-3.5 text-sky-300" />
+                                  <span>رابط السائق</span>
+                                </button>
+                              )}
+
                               <button
                                 type="button"
                                 onClick={() => {
@@ -3508,12 +3765,39 @@ export default function SuppliersClient({
                                     {toEnglishDigits(po.totalCost.toLocaleString('en-US'))} {lang === 'en' ? 'SAR' : 'ر.س'}
                                   </td>
                                   <td className="px-4 py-3">
-                                    <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-300/30">
-                                      {po.status === 'PENDING_APPROVAL' ? 'بانتظار الموافقة' : po.status === 'SENT' ? 'تم إرسال الإيميل' : po.status === 'IN_TRANSIT' ? 'جاري التوصيل' : po.status}
-                                    </span>
+                                    {isPOArrived(po) ? (
+                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-500/25 text-emerald-100 border border-emerald-300/45">
+                                        <CheckCircle2 className="w-3 h-3 text-emerald-300" />
+                                        <span>{lang === 'en' ? 'Arrived' : 'وصل المستودع'}</span>
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-300/30">
+                                        {po.status === 'PENDING_APPROVAL' ? 'بانتظار الموافقة' : po.status === 'SENT' ? 'تم إرسال الإيميل' : po.status === 'IN_TRANSIT' ? 'جاري التوصيل' : po.status}
+                                      </span>
+                                    )}
                                   </td>
                                   <td className="px-4 py-3 text-center">
-                                    <div className="flex items-center justify-center">
+                                    <div className="flex flex-wrap items-center justify-center gap-1">
+                                      {(po.arrival_photo_url || po.arrivalPhotoUrl || po.arrived_at || po.arrivedAt) ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenPODetailsAtArrivalProof(po)}
+                                          className="inline-flex items-center gap-1 text-[10px] font-extrabold text-emerald-100 bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-300/45 px-2 py-1 rounded-lg transition-all cursor-pointer"
+                                        >
+                                          <Camera className="w-3 h-3 text-amber-200" />
+                                          <span>صورة الوصول</span>
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => void handleCopyDriverLink(po)}
+                                          className="inline-flex items-center gap-1 text-[10px] font-bold text-sky-100 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 px-2 py-1 rounded-lg transition-all cursor-pointer"
+                                          title="نسخ رابط السائق"
+                                        >
+                                          <Link2 className="w-3 h-3 text-sky-300" />
+                                          <span>رابط السائق</span>
+                                        </button>
+                                      )}
                                       <button
                                         type="button"
                                         onClick={() => {
@@ -3735,23 +4019,44 @@ export default function SuppliersClient({
                                   </span>
                                 </td>
                                 <td className="px-4 py-3.5">
-                                  {(po.invoiceUrl || (po as any).invoice_url) ? (
-                                    <a
-                                      href={po.invoiceUrl || (po as any).invoice_url}
-                                      target="_blank"
-                                      rel="noopener noreferrer"
-                                      download
-                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-300/40 text-xs font-bold transition-all cursor-pointer shadow-sm"
-                                    >
-                                      <FileText className="w-3.5 h-3.5 text-teal-300" />
-                                      <span>data</span>
-                                      <ExternalLink className="w-3 h-3 text-teal-300/70" />
-                                    </a>
-                                  ) : (
-                                    <span className="text-[11px] text-white/40 italic">
-                                      {lang === 'en' ? 'No invoice' : 'لا توجد فاتورة'}
-                                    </span>
-                                  )}
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {(po.invoiceUrl || (po as any).invoice_url) ? (
+                                      <a
+                                        href={po.invoiceUrl || (po as any).invoice_url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        download
+                                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-300/40 text-xs font-bold transition-all cursor-pointer shadow-sm"
+                                      >
+                                        <FileText className="w-3.5 h-3.5 text-teal-300" />
+                                        <span>{lang === 'en' ? 'Invoice' : 'الفاتورة'}</span>
+                                        <ExternalLink className="w-3 h-3 text-teal-300/70" />
+                                      </a>
+                                    ) : (
+                                      <span className="text-[11px] text-white/40 italic">
+                                        {lang === 'en' ? 'No invoice' : 'لا توجد فاتورة'}
+                                      </span>
+                                    )}
+
+                                    {(po.arrival_photo_url || po.arrivalPhotoUrl) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setArrivalProofPreview({
+                                            poNumber: po.id,
+                                            supplierName: po.supplierName,
+                                            photoUrl: po.arrival_photo_url || po.arrivalPhotoUrl || '',
+                                            arrivedAt: po.arrived_at || po.arrivedAt,
+                                            gps: po.arrival_gps || po.arrivalGps,
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-300/45 text-xs font-bold transition-all cursor-pointer shadow-sm"
+                                      >
+                                        <Camera className="w-3.5 h-3.5 text-amber-200" />
+                                        <span>{lang === 'en' ? 'Arrival Photo' : 'صورة الوصول'}</span>
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="px-4 py-3.5 text-center">
                                   <div className="flex items-center justify-center">
@@ -4400,6 +4705,233 @@ export default function SuppliersClient({
                     </a>
                   </div>
                 )}
+
+                {/* Itemized Breakdown Table (بنود وأصناف أمر الشراء) */}
+                {(() => {
+                  const breakdownItems =
+                    Array.isArray(selectedPO.items) && selectedPO.items.length > 0
+                      ? selectedPO.items
+                      : [
+                          {
+                            itemId: selectedPO.itemId || '',
+                            itemName: selectedPO.itemName,
+                            quantity: selectedPO.quantity,
+                            unitPrice:
+                              selectedPO.quantity > 0
+                                ? Number((selectedPO.totalCost / selectedPO.quantity).toFixed(4))
+                                : 0,
+                            subtotal: selectedPO.totalCost,
+                          },
+                        ];
+
+                  return (
+                    <div className="bg-white/[0.04] border border-white/15 rounded-2xl overflow-hidden">
+                      <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/15 bg-white/[0.03]">
+                        <div className="flex items-center gap-2 text-xs font-extrabold text-white">
+                          <Package className="w-4 h-4 text-teal-300" />
+                          <span>بنود وأصناف أمر الشراء ({toEnglishDigits(breakdownItems.length)})</span>
+                        </div>
+                        <span className="text-xs font-mono font-extrabold text-emerald-300" dir="ltr">
+                          {toEnglishDigits(selectedPO.totalCost.toLocaleString('en-US'))} ر.س
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs text-white">
+                          <thead className="bg-white/5 text-white/70 border-b border-white/10">
+                            <tr>
+                              <th className="px-3 py-2 text-right font-bold">الصنف</th>
+                              <th className="px-3 py-2 text-center font-bold">الرمز</th>
+                              <th className="px-3 py-2 text-center font-bold">الكمية</th>
+                              <th className="px-3 py-2 text-center font-bold">سعر الوحدة</th>
+                              <th className="px-3 py-2 text-center font-bold">الإجمالي</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/10">
+                            {breakdownItems.map((line, i) => {
+                              const lineSubtotal =
+                                line.subtotal != null
+                                  ? line.subtotal
+                                  : line.unitPrice != null
+                                  ? Number((line.quantity * line.unitPrice).toFixed(2))
+                                  : breakdownItems.length === 1
+                                  ? selectedPO.totalCost
+                                  : 0;
+                              const lineUnitPrice =
+                                line.unitPrice != null
+                                  ? line.unitPrice
+                                  : line.quantity > 0
+                                  ? Number((lineSubtotal / line.quantity).toFixed(4))
+                                  : 0;
+                              return (
+                                <tr key={`${line.itemId}-${i}`} className="hover:bg-white/5">
+                                  <td className="px-3 py-2 font-bold text-white text-right">
+                                    {line.itemName}
+                                  </td>
+                                  <td className="px-3 py-2 text-center font-mono text-teal-200" dir="ltr">
+                                    {line.itemId || '—'}
+                                  </td>
+                                  <td className="px-3 py-2 text-center font-mono font-bold text-white" dir="ltr">
+                                    {toEnglishDigits(line.quantity.toLocaleString('en-US'))}
+                                  </td>
+                                  <td className="px-3 py-2 text-center font-mono text-white/80" dir="ltr">
+                                    {toEnglishDigits(lineUnitPrice)} ر.س
+                                  </td>
+                                  <td className="px-3 py-2 text-center font-mono font-bold text-emerald-300" dir="ltr">
+                                    {toEnglishDigits(lineSubtotal.toLocaleString('en-US'))} ر.س
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                          <tfoot className="bg-white/[0.06] border-t border-white/15 font-extrabold">
+                            <tr>
+                              <td colSpan={2} className="px-3 py-2 text-right text-white/80">
+                                الإجمالي الكلي للطلب
+                              </td>
+                              <td className="px-3 py-2 text-center font-mono text-white" dir="ltr">
+                                {toEnglishDigits(selectedPO.quantity.toLocaleString('en-US'))}
+                              </td>
+                              <td className="px-3 py-2 text-center text-white/40">—</td>
+                              <td className="px-3 py-2 text-center font-mono text-emerald-300" dir="ltr">
+                                {toEnglishDigits(selectedPO.totalCost.toLocaleString('en-US'))} ر.س
+                              </td>
+                            </tr>
+                          </tfoot>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Driver Delivery Proof Section (تتبع وصول الشحنة وإثبات السائق) */}
+                {(() => {
+                  const poTokenOrNumber =
+                    selectedPO.delivery_token || selectedPO.deliveryToken || selectedPO.id;
+                  const arrivalPhoto =
+                    selectedPO.arrival_photo_url || selectedPO.arrivalPhotoUrl || null;
+                  const arrivalTime = selectedPO.arrived_at || selectedPO.arrivedAt || null;
+                  const arrivalGps = selectedPO.arrival_gps || selectedPO.arrivalGps || null;
+                  const hasDriverProof = Boolean(arrivalPhoto || arrivalTime);
+
+                  return (
+                    <div
+                      id="po-driver-arrival-proof"
+                      className="bg-white/[0.04] backdrop-blur-md border border-sky-400/30 rounded-2xl p-4 space-y-3"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/15 pb-2.5">
+                        <div className="flex items-center gap-2">
+                          <Truck className="w-4 h-4 text-sky-300" />
+                          <span className="text-xs font-extrabold text-white">
+                            تتبع وصول الشحنة وإثبات السائق
+                          </span>
+                        </div>
+                        {hasDriverProof && (
+                          <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-extrabold bg-emerald-500/20 border border-emerald-300/45 text-emerald-100">
+                            <CheckCircle2 className="w-3 h-3 text-emerald-300" />
+                            <span>وصل المستودع</span>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyDriverLink(selectedPO)}
+                          className="w-full py-2.5 px-3 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 text-sky-100 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Link2 className="w-4 h-4 text-sky-300 shrink-0" />
+                          <span>نسخ رابط السائق</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySupplierWhatsApp(selectedPO)}
+                          className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-emerald-100 text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <MessageSquare className="w-4 h-4 text-emerald-300 shrink-0" />
+                          <span>نسخ رسالة واتساب للمورد</span>
+                        </button>
+                      </div>
+
+                      {hasDriverProof && (
+                        <div className="rounded-xl bg-emerald-950/40 border border-emerald-400/40 p-3.5 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-xs font-extrabold text-emerald-200">
+                              <CheckCircle2 className="w-4 h-4 text-emerald-300 shrink-0" />
+                              <span>تم توثيق وصول الشحنة للمستودع</span>
+                            </div>
+                            {arrivalTime && (
+                              <span
+                                className="text-[11px] font-mono font-bold text-white/85 bg-black/30 border border-white/15 px-2.5 py-0.5 rounded-lg"
+                                dir="ltr"
+                              >
+                                {toEnglishDigits(formatArrivalTimestampEnglish(arrivalTime))}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                            {arrivalPhoto && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setArrivalProofPreview({
+                                    poNumber: selectedPO.id,
+                                    supplierName: selectedPO.supplierName,
+                                    photoUrl: arrivalPhoto,
+                                    arrivedAt: arrivalTime,
+                                    gps: arrivalGps,
+                                  })
+                                }
+                                className="shrink-0 rounded-xl overflow-hidden border border-emerald-300/40 hover:border-emerald-200 transition-all cursor-pointer group relative"
+                                title="عرض صورة البضاعة كاملة"
+                              >
+                                <img
+                                  src={arrivalPhoto}
+                                  alt={`صورة وصول ${selectedPO.id}`}
+                                  className="w-24 h-20 object-cover group-hover:scale-105 transition-transform"
+                                />
+                              </button>
+                            )}
+
+                            <div className="flex flex-wrap items-center gap-2 flex-1">
+                              {arrivalPhoto && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setArrivalProofPreview({
+                                      poNumber: selectedPO.id,
+                                      supplierName: selectedPO.supplierName,
+                                      photoUrl: arrivalPhoto,
+                                      arrivedAt: arrivalTime,
+                                      gps: arrivalGps,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-300/45 text-amber-100 text-xs font-bold transition-all cursor-pointer"
+                                >
+                                  <Camera className="w-3.5 h-3.5 text-amber-200" />
+                                  <span>عرض صورة البضاعة كاملة</span>
+                                </button>
+                              )}
+
+                              {arrivalGps && (
+                                <a
+                                  href={`https://maps.google.com/?q=${encodeURIComponent(arrivalGps)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/20 text-emerald-200 text-xs font-bold transition-all"
+                                >
+                                  <MapPin className="w-3.5 h-3.5 text-emerald-300" />
+                                  <span>فتح الموقع على الخريطة</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Section A: Quantity & Partial Delivery Tracking (تتبع الاستلام والكميات) */}
                 {(() => {
@@ -5417,24 +5949,37 @@ export default function SuppliersClient({
         </div>
       )}
 
-      {/* Modal: Create Purchase Order (طلب توريد مع ملخص الاتفاق و 3 طرق دفع بتواريخ صريحة) */}
+      {/* Modal: Create Consolidated Multi-Item Purchase Order (إنشاء أمر شراء جديد) */}
       {isCreatePOModalOpen && (() => {
-        const matchedCatalogItem = availableItems.find(
-          (i) => (i.item_code || '').toUpperCase() === createPOItemCode.toUpperCase()
+        const supplierLinkedCodes = new Set(
+          allSupplierItems
+            .filter((si) => si.supplier_id === createPOSupplierId)
+            .map((si) => String(si.inventory_item_code || '').trim().toUpperCase())
         );
-        const uPerCarton =
-          matchedCatalogItem?.units_per_carton != null &&
-          Number(matchedCatalogItem.units_per_carton) > 0
-            ? Number(matchedCatalogItem.units_per_carton)
-            : CARTON_SIZES[createPOItemCode.toUpperCase()] || 1;
-        const cartonsCount = Math.max(1, Math.round((createPOQuantityUnits || 0) / uPerCarton));
-        const parsedUnitPrice = parseFloat(
-          String(createPOUnitPriceStr)
-            .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-            .trim()
+        const supplierLinkedCatalog = availableItems.filter((it) =>
+          supplierLinkedCodes.has(String(it.item_code || '').trim().toUpperCase())
         );
-        const validUnitPrice = !isNaN(parsedUnitPrice) && parsedUnitPrice >= 0 ? parsedUnitPrice : 0;
-        const calculatedTotalCost = Number(((createPOQuantityUnits || 0) * validUnitPrice).toFixed(2));
+        const otherCatalogItems = availableItems.filter(
+          (it) => !supplierLinkedCodes.has(String(it.item_code || '').trim().toUpperCase())
+        );
+
+        const computeOrderGrandTotal = (rows: OrderItemDraft[]) =>
+          Number(
+            rows
+              .reduce((sum, r) => {
+                const p = parseFloat(
+                  String(r.unitPriceStr)
+                    .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                    .trim()
+                );
+                const validP = !isNaN(p) && p >= 0 ? p : 0;
+                return sum + (r.units || 0) * validP;
+              }, 0)
+              .toFixed(2)
+          );
+
+        const grandTotalUnits = orderItems.reduce((sum, r) => sum + (r.units || 0), 0);
+        const calculatedTotalCost = computeOrderGrandTotal(orderItems);
 
         const parsedDeposit = parseFloat(
           String(createPODepositAmountStr)
@@ -5447,9 +5992,38 @@ export default function SuppliersClient({
           Number((calculatedTotalCost - validDeposit).toFixed(2))
         );
 
+        const updateRowsAndSync = (nextRows: OrderItemDraft[]) => {
+          setOrderItems(nextRows);
+          syncPaymentDraftsToGrandTotal(computeOrderGrandTotal(nextRows));
+        };
+
+        const handleAddOrderRow = () => {
+          const usedCodes = new Set(orderItems.map((r) => r.itemCode.toUpperCase()));
+          const nextCandidate =
+            supplierLinkedCatalog.find((i) => !usedCodes.has(i.item_code.toUpperCase())) ||
+            otherCatalogItems.find((i) => !usedCodes.has(i.item_code.toUpperCase())) ||
+            availableItems[0];
+          const nextCode = nextCandidate?.item_code || 'P1';
+          const uPerCarton = getUnitsPerCartonForCode(nextCode);
+          const defaultCartons = Math.max(1, Math.round(1000 / uPerCarton));
+          const suggestedPrice = getSuggestedPriceForSupplierItem(createPOSupplierId, nextCode);
+          const nextRows: OrderItemDraft[] = [
+            ...orderItems,
+            {
+              rowId: `row-${Date.now()}-${orderItems.length}`,
+              itemCode: nextCode,
+              unitMode: uPerCarton > 1 ? 'cartons' : 'units',
+              cartons: defaultCartons,
+              units: defaultCartons * uPerCarton,
+              unitPriceStr: String(suggestedPrice),
+            },
+          ];
+          updateRowsAndSync(nextRows);
+        };
+
         return (
           <div className="fixed inset-0 z-[85] flex items-center justify-center p-3 sm:p-5 bg-black/75 backdrop-blur-md animate-in fade-in">
-            <div className="font-sans bg-zinc-950/95 rounded-3xl w-full max-w-3xl max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-5 text-white border border-teal-500/35 shadow-[0_24px_70px_rgba(0,0,0,0.85)]">
+            <div className="font-sans bg-zinc-950/95 rounded-3xl w-full max-w-4xl max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-5 text-white border border-teal-500/35 shadow-[0_24px_70px_rgba(0,0,0,0.85)]">
               <div className="flex items-center justify-between border-b border-white/15 pb-3.5">
                 <div className="flex items-center gap-3">
                   <div className="p-2.5 rounded-2xl bg-teal-500/20 border border-teal-400/40 text-teal-300">
@@ -5457,13 +6031,10 @@ export default function SuppliersClient({
                   </div>
                   <div>
                     <h3 className="text-base sm:text-lg font-extrabold text-white">
-                      طلب توريد جديد
+                      إنشاء أمر شراء جديد (موحد لعدة أصناف)
                     </h3>
                     <p className="text-xs text-teal-200/85">
-                      المورد: <strong>{createPOSupplierName}</strong> • الصنف:{' '}
-                      <strong>
-                        {createPOItemName} ({createPOItemCode})
-                      </strong>
+                      اختر المورد وأضف صنفاً أو أكثر تحت رقم أمر شراء واحد ورابط سائق واحد.
                     </p>
                   </div>
                 </div>
@@ -5478,106 +6049,277 @@ export default function SuppliersClient({
               </div>
 
               <form onSubmit={handleSubmitCreatePOModal} className="space-y-4 text-xs">
-                {/* 1. Quantity (Cartons & Units) & Agreed Price */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-white/[0.03] border border-white/15 rounded-2xl p-4">
-                  <div className="space-y-1.5">
-                    <label className="font-bold text-white flex items-center justify-between">
-                      <span>الكمية (بالكرتون):</span>
-                      <span className="text-[10px] font-mono text-teal-300" lang="en">
-                        {uPerCarton.toLocaleString('en-US')} حبة/كرتون
-                      </span>
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      lang="en"
-                      dir="ltr"
-                      value={createPOQuantityUnits > 0 ? String(cartonsCount) : ''}
-                      onChange={(e) => {
-                        const clean = sanitizeEnglishNumericInput(e.target.value, false);
-                        const c = clean === '' ? 0 : parseInt(clean, 10) || 0;
-                        const nextUnits = c * uPerCarton;
-                        setCreatePOQuantityUnits(nextUnits);
-                        const nextTot = Number((nextUnits * validUnitPrice).toFixed(2));
-                        if (createPOCreditInstallments.length === 1) {
-                          setCreatePOCreditInstallments([
-                            { ...createPOCreditInstallments[0], amount: String(nextTot) },
-                          ]);
-                        }
-                        if (createPOBalanceInstallments.length === 1) {
-                          const rem = Math.max(0, Number((nextTot - validDeposit).toFixed(2)));
-                          setCreatePOBalanceInstallments([
-                            { ...createPOBalanceInstallments[0], amount: String(rem) },
-                          ]);
-                        }
-                      }}
-                      className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold text-center outline-none focus:border-teal-400"
-                    />
+                {/* 1. Supplier Selection First (المورد المعتمد) */}
+                <div className="bg-white/[0.03] border border-white/15 rounded-2xl p-4 space-y-2">
+                  <label className="font-extrabold text-teal-200 block text-xs sm:text-sm">
+                    1. المورد المعتمد:
+                  </label>
+                  <select
+                    value={createPOSupplierId}
+                    onChange={(e) => {
+                      const nextSupId = e.target.value;
+                      const sup = suppliers.find((s) => s.id === nextSupId);
+                      setCreatePOSupplierId(nextSupId);
+                      setCreatePOSupplierName(sup?.name_ar || sup?.name || 'المورد المعتمد');
+                      // Auto-update prices for rows that have a saved supplier_items price
+                      const updated = orderItems.map((r) => ({
+                        ...r,
+                        unitPriceStr: String(getSuggestedPriceForSupplierItem(nextSupId, r.itemCode)),
+                      }));
+                      updateRowsAndSync(updated);
+                    }}
+                    className="w-full bg-zinc-900 border border-white/20 rounded-xl px-3.5 py-2.5 text-white text-xs sm:text-sm font-bold outline-none focus:border-teal-400 cursor-pointer"
+                  >
+                    <option value="">-- اختر المورد المعتمد --</option>
+                    {suppliers.map((sup) => (
+                      <option key={sup.id} value={sup.id}>
+                        {sup.name_ar || sup.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* 2. Dynamic Multi-Item List (بنود وأصناف الطلب) */}
+                <div className="bg-white/[0.03] border border-white/15 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-extrabold text-white text-xs sm:text-sm">
+                      2. بنود وأصناف الطلب ({toEnglishDigits(orderItems.length)}):
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleAddOrderRow}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-teal-500/20 hover:bg-teal-500/30 border border-teal-300/45 text-teal-100 text-xs font-extrabold transition-all cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>+ إضافة صنف آخر للطلب</span>
+                    </button>
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="font-bold text-white block">إجمالي الوحدات (حبة):</label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      lang="en"
-                      dir="ltr"
-                      value={createPOQuantityUnits > 0 ? String(createPOQuantityUnits) : ''}
-                      onChange={(e) => {
-                        const clean = sanitizeEnglishNumericInput(e.target.value, false);
-                        const nextUnits = clean === '' ? 0 : parseInt(clean, 10) || 0;
-                        setCreatePOQuantityUnits(nextUnits);
-                        const nextTot = Number((nextUnits * validUnitPrice).toFixed(2));
-                        if (createPOCreditInstallments.length === 1) {
-                          setCreatePOCreditInstallments([
-                            { ...createPOCreditInstallments[0], amount: String(nextTot) },
-                          ]);
-                        }
-                        if (createPOBalanceInstallments.length === 1) {
-                          const rem = Math.max(0, Number((nextTot - validDeposit).toFixed(2)));
-                          setCreatePOBalanceInstallments([
-                            { ...createPOBalanceInstallments[0], amount: String(rem) },
-                          ]);
-                        }
-                      }}
-                      className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-sm font-bold text-center outline-none focus:border-teal-400"
-                    />
+                  <div className="space-y-3">
+                    {orderItems.map((row, idx) => {
+                      const uPerCarton = getUnitsPerCartonForCode(row.itemCode);
+                      const parsedP = parseFloat(
+                        String(row.unitPriceStr)
+                          .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                          .trim()
+                      );
+                      const validP = !isNaN(parsedP) && parsedP >= 0 ? parsedP : 0;
+                      const rowSubtotal = Number(((row.units || 0) * validP).toFixed(2));
+
+                      return (
+                        <div
+                          key={row.rowId}
+                          className="rounded-xl bg-black/35 border border-white/15 p-3 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-mono font-bold text-teal-300">
+                              بند #{toEnglishDigits(idx + 1)} • {toEnglishDigits(uPerCarton)} حبة/كرتون
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-mono font-extrabold text-emerald-300" dir="ltr">
+                                إجمالي الصنف: {toEnglishDigits(rowSubtotal.toLocaleString('en-US'))} ر.س
+                              </span>
+                              {orderItems.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const nextRows = orderItems.filter((r) => r.rowId !== row.rowId);
+                                    updateRowsAndSync(nextRows);
+                                  }}
+                                  className="p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-400/35 text-rose-200 cursor-pointer"
+                                  title="حذف الصنف"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                            {/* Flexible Item Dropdown */}
+                            <div className="md:col-span-5 space-y-1">
+                              <label className="text-[11px] font-bold text-white/75 block">
+                                الصنف:
+                              </label>
+                              <select
+                                value={row.itemCode}
+                                onChange={(e) => {
+                                  const nextCode = e.target.value;
+                                  const nextUPerCarton = getUnitsPerCartonForCode(nextCode);
+                                  const nextPrice = getSuggestedPriceForSupplierItem(
+                                    createPOSupplierId,
+                                    nextCode
+                                  );
+                                  const nextCartons = Math.max(1, row.cartons || 1);
+                                  const nextUnits =
+                                    row.unitMode === 'cartons'
+                                      ? nextCartons * nextUPerCarton
+                                      : Math.max(1, row.units || nextUPerCarton);
+                                  const nextRows = orderItems.map((r) =>
+                                    r.rowId === row.rowId
+                                      ? {
+                                          ...r,
+                                          itemCode: nextCode,
+                                          cartons: nextCartons,
+                                          units: nextUnits,
+                                          unitPriceStr: String(nextPrice),
+                                        }
+                                      : r
+                                  );
+                                  updateRowsAndSync(nextRows);
+                                }}
+                                className="w-full bg-zinc-900 border border-white/20 rounded-xl px-3 py-2 text-white text-xs font-bold outline-none focus:border-teal-400 cursor-pointer"
+                              >
+                                {supplierLinkedCatalog.length > 0 && (
+                                  <optgroup label="أصناف المورد المعتمدة">
+                                    {supplierLinkedCatalog.map((it) => (
+                                      <option key={`sup-${it.item_code}`} value={it.item_code}>
+                                        {it.item_name_ar} ({it.item_code})
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                )}
+                                <optgroup label="أصناف أخرى من المخزون (إضافة مؤقتة)">
+                                  {otherCatalogItems.map((it) => (
+                                    <option key={`oth-${it.item_code}`} value={it.item_code}>
+                                      {it.item_name_ar} ({it.item_code})
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              </select>
+                            </div>
+
+                            {/* Cartons / Units Mode Toggle + Input */}
+                            <div className="md:col-span-4 space-y-1">
+                              <div className="flex items-center justify-between text-[11px] font-bold text-white/75">
+                                <span>الكمية:</span>
+                                <div className="inline-flex rounded-lg bg-white/10 p-0.5 text-[10px]">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextRows = orderItems.map((r) =>
+                                        r.rowId === row.rowId
+                                          ? {
+                                              ...r,
+                                              unitMode: 'cartons' as const,
+                                              cartons: Math.max(1, Math.round((r.units || 0) / uPerCarton)),
+                                            }
+                                          : r
+                                      );
+                                      setOrderItems(nextRows);
+                                    }}
+                                    className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                                      row.unitMode === 'cartons'
+                                        ? 'bg-teal-500 text-white font-extrabold'
+                                        : 'text-white/70'
+                                    }`}
+                                  >
+                                    بالكرتون
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const nextRows = orderItems.map((r) =>
+                                        r.rowId === row.rowId
+                                          ? { ...r, unitMode: 'units' as const }
+                                          : r
+                                      );
+                                      setOrderItems(nextRows);
+                                    }}
+                                    className={`px-2 py-0.5 rounded-md cursor-pointer ${
+                                      row.unitMode === 'units'
+                                        ? 'bg-teal-500 text-white font-extrabold'
+                                        : 'text-white/70'
+                                    }`}
+                                  >
+                                    بالحبة
+                                  </button>
+                                </div>
+                              </div>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                lang="en"
+                                dir="ltr"
+                                value={
+                                  row.unitMode === 'cartons'
+                                    ? row.cartons > 0
+                                      ? String(row.cartons)
+                                      : ''
+                                    : row.units > 0
+                                    ? String(row.units)
+                                    : ''
+                                }
+                                onChange={(e) => {
+                                  const clean = sanitizeEnglishNumericInput(e.target.value, false);
+                                  const val = clean === '' ? 0 : parseInt(clean, 10) || 0;
+                                  const nextRows = orderItems.map((r) => {
+                                    if (r.rowId !== row.rowId) return r;
+                                    if (r.unitMode === 'cartons') {
+                                      return { ...r, cartons: val, units: val * uPerCarton };
+                                    }
+                                    return {
+                                      ...r,
+                                      units: val,
+                                      cartons: Math.max(1, Math.round(val / uPerCarton)),
+                                    };
+                                  });
+                                  updateRowsAndSync(nextRows);
+                                }}
+                                className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-xs font-bold text-center outline-none focus:border-teal-400"
+                              />
+                              <div className="text-[10px] text-white/55 font-mono text-center" dir="ltr">
+                                = {toEnglishDigits(row.units.toLocaleString('en-US'))} حبة
+                              </div>
+                            </div>
+
+                            {/* Editable Unit Price */}
+                            <div className="md:col-span-3 space-y-1">
+                              <label className="text-[11px] font-bold text-white/75 block">
+                                سعر الحبة (ر.س):
+                              </label>
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                lang="en"
+                                dir="ltr"
+                                value={row.unitPriceStr}
+                                onChange={(e) => {
+                                  const raw = sanitizeEnglishNumericInput(e.target.value, true);
+                                  const nextRows = orderItems.map((r) =>
+                                    r.rowId === row.rowId ? { ...r, unitPriceStr: raw } : r
+                                  );
+                                  updateRowsAndSync(nextRows);
+                                }}
+                                className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-emerald-300 font-mono text-xs font-bold text-center outline-none focus:border-teal-400"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
 
-                  <div className="space-y-1.5">
-                    <label className="font-bold text-white flex items-center justify-between">
-                      <span>سعر الحبة (ر.س):</span>
-                      <span className="text-[11px] font-mono text-emerald-300" lang="en">
-                        الإجمالي: {calculatedTotalCost.toLocaleString('en-US')} ر.س
-                      </span>
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      lang="en"
-                      dir="ltr"
-                      value={createPOUnitPriceStr}
-                      onChange={(e) => {
-                        const raw = sanitizeEnglishNumericInput(e.target.value, true);
-                        setCreatePOUnitPriceStr(raw);
-                        const p = parseFloat(raw);
-                        if (!isNaN(p) && p >= 0) {
-                          const nextTot = Number(((createPOQuantityUnits || 0) * p).toFixed(2));
-                          if (createPOCreditInstallments.length === 1) {
-                            setCreatePOCreditInstallments([
-                              { ...createPOCreditInstallments[0], amount: String(nextTot) },
-                            ]);
-                          }
-                          if (createPOBalanceInstallments.length === 1) {
-                            const rem = Math.max(0, Number((nextTot - validDeposit).toFixed(2)));
-                            setCreatePOBalanceInstallments([
-                              { ...createPOBalanceInstallments[0], amount: String(rem) },
-                            ]);
-                          }
-                        }
-                      }}
-                      className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-emerald-300 font-mono text-sm font-bold text-center outline-none focus:border-teal-400"
-                    />
+                  {/* Grand Total Footer */}
+                  <div className="grid grid-cols-3 gap-2 rounded-2xl bg-emerald-950/35 border border-emerald-400/35 p-3 text-center">
+                    <div>
+                      <div className="text-[10px] text-white/65 font-bold">عدد الأصناف</div>
+                      <div className="text-sm font-mono font-extrabold text-white mt-0.5" dir="ltr">
+                        {toEnglishDigits(orderItems.length)}
+                      </div>
+                    </div>
+                    <div className="border-x border-white/15">
+                      <div className="text-[10px] text-white/65 font-bold">إجمالي الوحدات</div>
+                      <div className="text-sm font-mono font-extrabold text-teal-200 mt-0.5" dir="ltr">
+                        {toEnglishDigits(grandTotalUnits.toLocaleString('en-US'))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-white/65 font-bold">التكلفة الإجمالية للطلب</div>
+                      <div className="text-sm font-mono font-extrabold text-emerald-300 mt-0.5" dir="ltr">
+                        {toEnglishDigits(calculatedTotalCost.toLocaleString('en-US'))} ر.س
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -6029,6 +6771,10 @@ export default function SuppliersClient({
           </div>
         );
       })()}
+      <ArrivalPhotoPreviewModal
+        data={arrivalProofPreview}
+        onClose={() => setArrivalProofPreview(null)}
+      />
     </div>
   );
 }

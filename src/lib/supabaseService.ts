@@ -891,6 +891,9 @@ export interface SupabasePurchaseOrderItem {
   itemId: string;
   itemName: string;
   quantity: number;
+  cartons?: number;
+  unitPrice?: number;
+  subtotal?: number;
 }
 
 export interface SupabasePurchaseOrder {
@@ -920,6 +923,21 @@ export interface SupabasePurchaseOrder {
   received_at?: string;
   notes?: string | null;
   payment_type?: 'full_payment' | 'deposit_and_balance' | 'full_credit' | string | null;
+  delivery_token?: string | null;
+  deliveryToken?: string | null;
+  arrival_photo_url?: string | null;
+  arrivalPhotoUrl?: string | null;
+  arrival_gps?: string | null;
+  arrivalGps?: string | null;
+  arrived_at?: string | null;
+  arrivedAt?: string | null;
+}
+
+export function generateDeliveryToken(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`.slice(0, 16);
 }
 
 /**
@@ -1064,6 +1082,14 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
         invoice_url: row.invoice_url || undefined,
         receiverSignature: row.receiver_signature || undefined,
         receiver_signature: row.receiver_signature || undefined,
+        delivery_token: row.delivery_token || undefined,
+        deliveryToken: row.delivery_token || undefined,
+        arrival_photo_url: row.arrival_photo_url || undefined,
+        arrivalPhotoUrl: row.arrival_photo_url || undefined,
+        arrival_gps: row.arrival_gps || undefined,
+        arrivalGps: row.arrival_gps || undefined,
+        arrived_at: row.arrived_at || undefined,
+        arrivedAt: row.arrived_at || undefined,
       });
     } else {
       existing.quantity += qty;
@@ -1093,6 +1119,55 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
   return Array.from(groupedMap.values());
 }
 
+export interface ConsolidatedPOItemInput {
+  item_code: string;
+  item_name: string;
+  quantity: number;
+  cartons?: number;
+  unit_price: number;
+  subtotal: number;
+}
+
+/**
+ * Create a consolidated multi-item Purchase Order sharing ONE `po_number` and ONE `delivery_token`.
+ */
+export async function createConsolidatedPurchaseOrder(poData: {
+  po_number?: string;
+  supplier_id?: string;
+  items: ConsolidatedPOItemInput[];
+  status?: string;
+  created_by: string;
+  notes?: string | null;
+  payment_type?: string | null;
+  delivery_token?: string | null;
+}): Promise<SupabasePurchaseOrder> {
+  const creatorUserId = (poData.created_by || '').trim();
+  if (!creatorUserId) {
+    throw new Error('لا يمكن إنشاء أمر شراء بدون جلسة مستخدم موثقة (Missing user.id)');
+  }
+  if (!Array.isArray(poData.items) || poData.items.length === 0) {
+    throw new Error('يرجى إضافة صنف واحد على الأقل إلى أمر الشراء');
+  }
+
+  const poNumber = poData.po_number || `PO-${Math.floor(1000 + Math.random() * 9000)}`;
+  const resolvedToken = (poData.delivery_token || '').trim() || poNumber;
+
+  const res = await fetch('/api/purchase-orders', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...poData,
+      po_number: poNumber,
+      delivery_token: resolvedToken,
+    }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(json?.error || 'تعذر حفظ أمر الشراء الموحّد في قاعدة البيانات');
+  }
+  return json.purchaseOrder as SupabasePurchaseOrder;
+}
+
 /**
  * Create and insert a new Purchase Order into Supabase `purchase_orders` table.
  * Links `created_by` strictly to the authenticated Supabase user ID (`user.id`).
@@ -1107,17 +1182,20 @@ export async function createPurchaseOrder(poData: {
   created_by: string;
   notes?: string | null;
   payment_type?: string | null;
+  delivery_token?: string | null;
 }): Promise<SupabasePurchaseOrder> {
   const creatorUserId = (poData.created_by || '').trim();
   if (!creatorUserId) {
     throw new Error('لا يمكن إنشاء أمر شراء بدون جلسة مستخدم موثقة (Missing user.id)');
   }
 
+  const resolvedToken = (poData.delivery_token || '').trim() || generateDeliveryToken();
+
   if (typeof window !== 'undefined') {
     const res = await fetch('/api/purchase-orders', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(poData),
+      body: JSON.stringify({ ...poData, delivery_token: resolvedToken }),
     });
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {

@@ -39,6 +39,6 @@ export const config = {
      * - /_next/image (image optimization)
      * - static files (.svg, .png, .jpg, .ico, etc.)
      */
-    "/((?!login|api/auth|api/chat|api/cron|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
   ],
 };

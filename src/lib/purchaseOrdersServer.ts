@@ -109,6 +109,18 @@ interface RawPurchaseOrderRow {
   created_by?: string | null;
   invoice_url?: string | null;
   receiver_signature?: string | null;
+  delivery_token?: string | null;
+  arrival_photo_url?: string | null;
+  arrival_gps?: string | null;
+  arrived_at?: string | null;
+  items?: Array<{
+    item_code?: string;
+    item_name?: string;
+    quantity?: number;
+    cartons?: number;
+    unit_price?: number;
+    subtotal?: number;
+  }> | null;
   suppliers?: { id?: string; name_ar?: string; name_en?: string } | Array<{ id?: string; name_ar?: string; name_en?: string }> | null;
   inventory_items?: { item_code?: string; item_name_ar?: string; category_ar?: string } | Array<{ item_code?: string; item_name_ar?: string; category_ar?: string }> | null;
 }
@@ -206,13 +218,36 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
     }
 
     const existing = groupedMap.get(poNum);
+    const jsonItemMeta = Array.isArray(row.items)
+      ? row.items.find((it) => String(it.item_code || '').trim().toUpperCase() === code)
+      : undefined;
+    const derivedUnitPrice =
+      jsonItemMeta?.unit_price != null
+        ? Number(jsonItemMeta.unit_price)
+        : qty > 0
+        ? Number((cost / qty).toFixed(4))
+        : 0;
+    const derivedSubtotal =
+      jsonItemMeta?.subtotal != null ? Number(jsonItemMeta.subtotal) : cost;
+
     if (!existing) {
       groupedMap.set(poNum, {
         id: poNum,
         po_number: poNum,
         itemId: code,
         itemName,
-        items: code ? [{ itemId: code, itemName, quantity: qty }] : [],
+        items: code
+          ? [
+              {
+                itemId: code,
+                itemName,
+                quantity: qty,
+                cartons: jsonItemMeta?.cartons != null ? Number(jsonItemMeta.cartons) : undefined,
+                unitPrice: derivedUnitPrice,
+                subtotal: derivedSubtotal,
+              },
+            ]
+          : [],
         supplierName: supName,
         supplier_id: row.supplier_id || '',
         supplierId: row.supplier_id || '',
@@ -234,6 +269,14 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
         received_at: row.received_at || undefined,
         notes: row.notes || undefined,
         payment_type: row.payment_type || undefined,
+        delivery_token: row.delivery_token || undefined,
+        deliveryToken: row.delivery_token || undefined,
+        arrival_photo_url: row.arrival_photo_url || undefined,
+        arrivalPhotoUrl: row.arrival_photo_url || undefined,
+        arrival_gps: row.arrival_gps || undefined,
+        arrivalGps: row.arrival_gps || undefined,
+        arrived_at: row.arrived_at || undefined,
+        arrivedAt: row.arrived_at || undefined,
       });
     } else {
       existing.quantity += qty;
@@ -243,12 +286,22 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
         const matchIdx = currentItems.findIndex(it => it.itemId === code);
         if (matchIdx >= 0) {
           currentItems[matchIdx].quantity += qty;
+          currentItems[matchIdx].subtotal = Number(
+            ((currentItems[matchIdx].subtotal || 0) + derivedSubtotal).toFixed(2)
+          );
         } else {
-          currentItems.push({ itemId: code, itemName, quantity: qty });
+          currentItems.push({
+            itemId: code,
+            itemName,
+            quantity: qty,
+            cartons: jsonItemMeta?.cartons != null ? Number(jsonItemMeta.cartons) : undefined,
+            unitPrice: derivedUnitPrice,
+            subtotal: derivedSubtotal,
+          });
         }
         existing.items = currentItems;
         if (currentItems.length > 1) {
-          existing.itemName = `${currentItems[0].itemName} (+${currentItems.length - 1})`;
+          existing.itemName = `${currentItems[0].itemName} + ${currentItems[1].itemName} (${currentItems.length} أصناف)`;
         }
       }
       if (!existing.createdBy && resolvedCreatorName) {
@@ -256,6 +309,22 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
       }
       if (!existing.createdById && resolvedCreatorId) {
         existing.createdById = resolvedCreatorId;
+      }
+      if (!existing.delivery_token && row.delivery_token) {
+        existing.delivery_token = row.delivery_token;
+        existing.deliveryToken = row.delivery_token;
+      }
+      if (!existing.arrival_photo_url && row.arrival_photo_url) {
+        existing.arrival_photo_url = row.arrival_photo_url;
+        existing.arrivalPhotoUrl = row.arrival_photo_url;
+      }
+      if (!existing.arrived_at && row.arrived_at) {
+        existing.arrived_at = row.arrived_at;
+        existing.arrivedAt = row.arrived_at;
+      }
+      if (!existing.arrival_gps && row.arrival_gps) {
+        existing.arrival_gps = row.arrival_gps;
+        existing.arrivalGps = row.arrival_gps;
       }
     }
   }
@@ -277,6 +346,7 @@ export async function createPurchaseOrderServer(
     status?: string;
     notes?: string | null;
     payment_type?: string | null;
+    delivery_token?: string | null;
   },
   authenticatedUserId: string,
   fallbackDisplayName?: string
@@ -288,6 +358,25 @@ export async function createPurchaseOrderServer(
 
   const supabaseAdmin = getSupabaseAdmin();
   const poNumber = poData.po_number || `PO-${Math.floor(1000 + Math.random() * 9000)}`;
+
+  // Reuse existing delivery_token if this PO number already has rows (consolidated order),
+  // otherwise use provided token or generate a fresh 16-char token
+  let deliveryToken = String(poData.delivery_token || '').trim();
+  if (!deliveryToken) {
+    const { data: existingRow } = await supabaseAdmin
+      .from('purchase_orders')
+      .select('delivery_token')
+      .eq('po_number', poNumber)
+      .not('delivery_token', 'is', null)
+      .limit(1)
+      .maybeSingle();
+    if (existingRow?.delivery_token) {
+      deliveryToken = String(existingRow.delivery_token).trim();
+    }
+  }
+  if (!deliveryToken) {
+    deliveryToken = crypto.randomUUID().replace(/-/g, '').slice(0, 16);
+  }
 
   const selectColumns = `
       po_number,
@@ -333,8 +422,10 @@ export async function createPurchaseOrderServer(
     throw new Error(`تعذر حفظ أمر الشراء في Supabase: ${error?.message || 'Unknown error'}`);
   }
 
-  // Best-effort update of optional columns (notes, payment_type) if present in schema
-  const extraCols: Record<string, unknown> = {};
+  // Best-effort update of optional columns (notes, payment_type, delivery_token) if present in schema
+  const extraCols: Record<string, unknown> = {
+    delivery_token: deliveryToken,
+  };
   if (poData.notes !== undefined && poData.notes !== null && String(poData.notes).trim()) {
     extraCols.notes = String(poData.notes).trim();
   }
@@ -377,6 +468,8 @@ export async function createPurchaseOrderServer(
     createdById: userId,
     notes: poData.notes ? String(poData.notes).trim() : undefined,
     payment_type: poData.payment_type ? String(poData.payment_type).trim() : undefined,
+    delivery_token: deliveryToken,
+    deliveryToken,
   };
 }
 

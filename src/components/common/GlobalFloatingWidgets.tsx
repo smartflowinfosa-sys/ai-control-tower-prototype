@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import { usePathname } from "next/navigation";
 
 const AIAssistantWidget = dynamic(
   () => import("@/components/chat/AIAssistantWidget"),
@@ -23,6 +24,11 @@ const GlobalMeetingBanner = dynamic(
 );
 
 export default function GlobalFloatingWidgets() {
+  const pathname = usePathname();
+  if (pathname === "/login" || pathname?.startsWith("/delivery")) {
+    return null;
+  }
+
   return (
     <>
       <GlobalMeetingBanner />

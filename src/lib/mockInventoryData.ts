@@ -70,6 +70,9 @@ export interface PurchaseOrderLineItem {
   itemId: string;
   itemName: string;
   quantity: number;
+  cartons?: number;
+  unitPrice?: number;
+  subtotal?: number;
 }
 
 export interface PurchaseOrder {
@@ -96,6 +99,14 @@ export interface PurchaseOrder {
   received_at?: string;
   notes?: string | null;
   payment_type?: 'full_payment' | 'deposit_and_balance' | 'full_credit' | string | null;
+  delivery_token?: string | null;
+  deliveryToken?: string | null;
+  arrival_photo_url?: string | null;
+  arrivalPhotoUrl?: string | null;
+  arrival_gps?: string | null;
+  arrivalGps?: string | null;
+  arrived_at?: string | null;
+  arrivedAt?: string | null;
 }
 
 export const initialPurchaseOrders: PurchaseOrder[] = [

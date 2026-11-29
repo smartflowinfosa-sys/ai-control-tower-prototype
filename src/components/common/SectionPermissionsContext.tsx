@@ -60,7 +60,7 @@ export function normalizeAllowedSections(raw: unknown): SectionKey[] {
 
 export function getSectionKeyForPath(pathname: string | null | undefined): SectionKey | null {
   const path = String(pathname || "").trim();
-  if (!path || path === "/login") return null;
+  if (!path || path === "/login" || path.startsWith("/delivery")) return null;
   if (path === "/" || path === "/dashboard" || path.startsWith("/dashboard/")) return "dashboard";
   if (path === "/operations/quantity" || path.startsWith("/operations/quantity/")) return "reports_quantity";
   if (path === "/operations/packaging" || path.startsWith("/operations/packaging/")) return "reports_packaging";

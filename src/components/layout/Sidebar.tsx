@@ -147,8 +147,8 @@ export default function Sidebar() {
   const closeDrawer = () => { setIsOpen(false); menuButton.current?.focus(); };
   const currentDisplayName = lang === 'ar' ? currentUser.name_ar : currentUser.name_en;
 
-  // Unconditionally rendered hooks above; do not render sidebar on login page
-  if (pathname === '/login') return null;
+  // Unconditionally rendered hooks above; do not render sidebar on login or public driver delivery pages
+  if (pathname === '/login' || pathname?.startsWith('/delivery')) return null;
 
   return (
     <>

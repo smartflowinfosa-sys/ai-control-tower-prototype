@@ -56,7 +56,166 @@ export async function POST(req: Request) {
     }
 
     const body = await req.json();
-    const { po_number, supplier_id, inventory_item_code, quantity, total_cost, status, notes, payment_type } = body || {};
+    const {
+      po_number,
+      supplier_id,
+      inventory_item_code,
+      quantity,
+      total_cost,
+      status,
+      notes,
+      payment_type,
+      delivery_token,
+      items,
+    } = body || {};
+
+    // Consolidated Multi-Item PO Creation (one unified po_number & one shared delivery_token)
+    if (Array.isArray(items) && items.length > 0) {
+      const normalizedItems = items
+        .map(
+          (it: {
+            item_code?: string;
+            item_name?: string;
+            quantity?: number;
+            cartons?: number;
+            unit_price?: number;
+            subtotal?: number;
+          }) => {
+            const code = String(it?.item_code || '').trim().toUpperCase();
+            const qty = Math.max(0, Math.round(Number(it?.quantity) || 0));
+            const unitPrice = Math.max(0, Number(it?.unit_price) || 0);
+            const subtotal =
+              it?.subtotal != null
+                ? Number(Number(it.subtotal).toFixed(2))
+                : Number((qty * unitPrice).toFixed(2));
+            return {
+              item_code: code,
+              item_name: String(it?.item_name || code || 'صنف توريد').trim(),
+              quantity: qty,
+              cartons: it?.cartons != null ? Number(it.cartons) : undefined,
+              unit_price: unitPrice,
+              subtotal,
+            };
+          }
+        )
+        .filter((it) => Boolean(it.item_code) && it.quantity > 0);
+
+      if (normalizedItems.length === 0) {
+        return NextResponse.json(
+          { error: 'يرجى إضافة صنف واحد صحيح على الأقل مع كمية أكبر من الصفر' },
+          { status: 400 }
+        );
+      }
+
+      const unifiedPoNumber =
+        String(po_number || '').trim() || `PO-${Math.floor(1000 + Math.random() * 9000)}`;
+      const sharedToken = String(delivery_token || '').trim() || unifiedPoNumber;
+      const cleanNotes = typeof notes === 'string' ? notes.trim() || null : null;
+      const cleanPaymentType =
+        typeof payment_type === 'string' ? payment_type.trim() || null : null;
+      const poStatus = String(status || 'PENDING_APPROVAL').trim() || 'PENDING_APPROVAL';
+
+      const supabaseAdmin = getSupabaseAdmin();
+
+      // Insert one row per item sharing the exact same po_number, supplier_id, status, created_by
+      const insertRows = normalizedItems.map((it) => ({
+        po_number: unifiedPoNumber,
+        supplier_id: supplier_id || null,
+        inventory_item_code: it.item_code,
+        quantity: it.quantity,
+        total_cost: it.subtotal,
+        status: poStatus,
+        created_by: userId,
+      }));
+
+      const { data: insertedRows, error: insertErr } = await supabaseAdmin
+        .from('purchase_orders')
+        .insert(insertRows)
+        .select('po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at');
+
+      if (insertErr || !insertedRows) {
+        console.error('[POST /api/purchase-orders] Multi-item insert error:', insertErr);
+        return NextResponse.json(
+          { error: `تعذر حفظ أمر الشراء الموحّد في Supabase: ${insertErr?.message || 'Unknown error'}` },
+          { status: 500 }
+        );
+      }
+
+      // Best-effort update of optional columns (delivery_token, notes, payment_type, items JSONB)
+      const optionalPatch: Record<string, unknown> = {
+        delivery_token: sharedToken,
+      };
+      if (cleanNotes) optionalPatch.notes = cleanNotes;
+      if (cleanPaymentType) optionalPatch.payment_type = cleanPaymentType;
+
+      await supabaseAdmin
+        .from('purchase_orders')
+        .update({ ...optionalPatch, items: normalizedItems })
+        .eq('po_number', unifiedPoNumber)
+        .then(async (res) => {
+          if (res.error) {
+            // Retry without `items` JSONB if column not migrated yet
+            await supabaseAdmin
+              .from('purchase_orders')
+              .update(optionalPatch)
+              .eq('po_number', unifiedPoNumber)
+              .then(() => undefined, () => undefined);
+          }
+        }, () => undefined);
+
+      // Resolve supplier name
+      let resolvedSupplierName = 'المورد المعتمد';
+      if (supplier_id) {
+        const { data: supRow } = await supabaseAdmin
+          .from('suppliers')
+          .select('name_ar, name_en')
+          .eq('id', supplier_id)
+          .maybeSingle();
+        if (supRow) {
+          resolvedSupplierName = supRow.name_ar || supRow.name_en || resolvedSupplierName;
+        }
+      }
+
+      const grandTotalUnits = normalizedItems.reduce((s, it) => s + it.quantity, 0);
+      const grandTotalCost = Number(
+        normalizedItems.reduce((s, it) => s + it.subtotal, 0).toFixed(2)
+      );
+      const combinedItemName =
+        normalizedItems.length === 1
+          ? normalizedItems[0].item_name
+          : `${normalizedItems[0].item_name} + ${normalizedItems[1].item_name} (${normalizedItems.length} أصناف)`;
+
+      const consolidatedPO = {
+        id: unifiedPoNumber,
+        po_number: unifiedPoNumber,
+        itemId: normalizedItems[0].item_code,
+        itemName: combinedItemName,
+        items: normalizedItems.map((it) => ({
+          itemId: it.item_code,
+          itemName: it.item_name,
+          quantity: it.quantity,
+          cartons: it.cartons,
+          unitPrice: it.unit_price,
+          subtotal: it.subtotal,
+        })),
+        supplierName: resolvedSupplierName,
+        supplier_id: supplier_id || '',
+        supplierId: supplier_id || '',
+        quantity: grandTotalUnits,
+        totalCost: grandTotalCost,
+        status: poStatus,
+        createdAt: new Date().toLocaleDateString('en-US'),
+        createdBy: fallbackName,
+        createdById: userId,
+        notes: cleanNotes,
+        payment_type: cleanPaymentType,
+        delivery_token: sharedToken,
+        deliveryToken: sharedToken,
+      };
+
+      revalidateTag('purchase-orders', 'max');
+      return NextResponse.json({ purchaseOrder: consolidatedPO });
+    }
 
     if (!inventory_item_code || !quantity || Number(quantity) <= 0) {
       return NextResponse.json(
@@ -75,6 +234,7 @@ export async function POST(req: Request) {
         status,
         notes: typeof notes === 'string' ? notes.trim() || null : null,
         payment_type: typeof payment_type === 'string' ? payment_type.trim() || null : null,
+        delivery_token: typeof delivery_token === 'string' ? delivery_token.trim() || null : null,
       },
       userId,
       fallbackName
