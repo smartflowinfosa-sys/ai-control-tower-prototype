@@ -315,9 +315,10 @@ export default function InventoryClient({
     };
   }, []);
 
-  // Historical Consumption Drawer (Slide-over) State — defaults to Today (Start Date = Today, End Date = Today)
+  // Historical Consumption Drawer (Slide-over) State — defaults to Month (Last 30 days up to Today)
   const [historyDrawerItem, setHistoryDrawerItem] = useState<SupabaseInventoryItem | null>(null);
-  const [historyStartDate, setHistoryStartDate] = useState<string>(() => getDateStringDaysAgo(0));
+  const [historyPeriodFilter, setHistoryPeriodFilter] = useState<'today' | 'week' | 'month' | 'all' | 'custom'>('month');
+  const [historyStartDate, setHistoryStartDate] = useState<string>(() => getDateStringDaysAgo(29));
   const [historyEndDate, setHistoryEndDate] = useState<string>(() => getDateStringDaysAgo(0));
   const [historyRows, setHistoryRows] = useState<SupabaseConsumptionHistoryRow[]>([]);
   const [isLoadingHistory, setIsLoadingHistory] = useState<boolean>(false);
@@ -349,17 +350,23 @@ export default function InventoryClient({
   );
 
   const handleOpenHistoryDrawer = (item: SupabaseInventoryItem) => {
-    const defaultStart = getDateStringDaysAgo(0);
+    const defaultStart = getDateStringDaysAgo(29);
     const defaultEnd = getDateStringDaysAgo(0);
+    setHistoryPeriodFilter('month');
     setHistoryStartDate(defaultStart);
     setHistoryEndDate(defaultEnd);
     setHistoryDrawerItem(item);
     void loadConsumptionHistory(item.item_code, defaultStart, defaultEnd);
   };
 
-  const handleHistoryDateChange = (newStart: string, newEnd: string) => {
+  const handleHistoryDateChange = (
+    newStart: string,
+    newEnd: string,
+    period: 'today' | 'week' | 'month' | 'all' | 'custom' = 'custom'
+  ) => {
     const cleanStart = formatEnglishDate(newStart);
     const cleanEnd = formatEnglishDate(newEnd);
+    setHistoryPeriodFilter(period);
     setHistoryStartDate(cleanStart);
     setHistoryEndDate(cleanEnd);
     if (historyDrawerItem) {
@@ -5259,20 +5266,22 @@ export default function InventoryClient({
               {/* Drawer Header with Item Name & Code */}
               <div className="p-5 sm:p-6 border-b border-white/15 bg-white/[0.03]">
                 <div className="flex items-start justify-between gap-4">
-                  <div className="space-y-1.5 flex-1">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="inline-flex items-center justify-center w-8 h-8 rounded-xl bg-teal-500/20 border border-teal-400/40 text-teal-300">
+                  <div className="space-y-2 flex-1">
+                    <div className="flex items-center gap-3">
+                      <span className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-teal-500/20 border border-teal-400/40 text-teal-300 shrink-0">
                         <Clock className="w-4 h-4" />
                       </span>
-                      <h3 className="text-base sm:text-lg font-extrabold text-white">
-                        {getItemDisplayName(historyDrawerItem)} {itemCode}
-                      </h3>
+                      <div className="flex flex-col items-start text-right">
+                        <h3 className="text-base sm:text-lg font-extrabold text-white leading-tight">
+                          {getItemDisplayName(historyDrawerItem)} {itemCode}
+                        </h3>
+                        {historyDrawerItem.item_name_en || stdInfo?.nameEn ? (
+                          <span className="text-xs text-slate-400 font-medium mt-0.5">
+                            {historyDrawerItem.item_name_en || stdInfo?.nameEn}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
-                    {historyDrawerItem.item_name_en || stdInfo?.nameEn ? (
-                      <p className="text-xs text-white/50 font-mono" dir="ltr">
-                        {historyDrawerItem.item_name_en || stdInfo?.nameEn}
-                      </p>
-                    ) : null}
 
                     {/* Live Balance: إجمالي المخزون: */}
                     <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-teal-500/10 border border-teal-400/30 text-xs sm:text-sm mt-1">
@@ -5324,30 +5333,46 @@ export default function InventoryClient({
                       type="button"
                       onClick={() => {
                         const today = getDateStringDaysAgo(0);
-                        handleHistoryDateChange(today, today);
+                        handleHistoryDateChange(today, today, 'today');
                       }}
-                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-teal-500/20 hover:bg-teal-500/30 border border-teal-400/40 text-teal-200 cursor-pointer transition-colors"
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors border ${
+                        historyPeriodFilter === 'today'
+                          ? 'bg-teal-500/25 border-teal-400/50 text-teal-100 shadow-sm'
+                          : 'bg-white/8 hover:bg-white/15 border-white/15 text-white/85'
+                      }`}
                     >
                       اليوم
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleHistoryDateChange(getDateStringDaysAgo(6), getDateStringDaysAgo(0))}
-                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white/8 hover:bg-white/15 border border-white/15 text-white/85 cursor-pointer transition-colors"
+                      onClick={() => handleHistoryDateChange(getDateStringDaysAgo(6), getDateStringDaysAgo(0), 'week')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors border ${
+                        historyPeriodFilter === 'week'
+                          ? 'bg-teal-500/25 border-teal-400/50 text-teal-100 shadow-sm'
+                          : 'bg-white/8 hover:bg-white/15 border-white/15 text-white/85'
+                      }`}
                     >
                       آخر 7 أيام
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleHistoryDateChange(getDateStringDaysAgo(29), getDateStringDaysAgo(0))}
-                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white/8 hover:bg-white/15 border border-white/15 text-white/85 cursor-pointer transition-colors"
+                      onClick={() => handleHistoryDateChange(getDateStringDaysAgo(29), getDateStringDaysAgo(0), 'month')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors border ${
+                        historyPeriodFilter === 'month'
+                          ? 'bg-teal-500/25 border-teal-400/50 text-teal-100 shadow-sm'
+                          : 'bg-white/8 hover:bg-white/15 border-white/15 text-white/85'
+                      }`}
                     >
                       شهر
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleHistoryDateChange('2026-11-07', '')}
-                      className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-white/8 hover:bg-white/15 border border-white/15 text-white/85 cursor-pointer transition-colors"
+                      onClick={() => handleHistoryDateChange('2026-11-07', '', 'all')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer transition-colors border ${
+                        historyPeriodFilter === 'all'
+                          ? 'bg-teal-500/25 border-teal-400/50 text-teal-100 shadow-sm'
+                          : 'bg-white/8 hover:bg-white/15 border-white/15 text-white/85'
+                      }`}
                     >
                       الكل
                     </button>
