@@ -322,6 +322,7 @@ export default function SuppliersClient({
   const [isDeletingPO, setIsDeletingPO] = useState<boolean>(false);
   const [poToComplete, setPoToComplete] = useState<PurchaseOrder | null>(null);
   const [arrivalProofPreview, setArrivalProofPreview] = useState<ArrivalProofPreviewData | null>(null);
+  const [shortLinksCache, setShortLinksCache] = useState<Record<string, string>>({});
 
   const ensurePOPersistedForDelivery = async (po: PurchaseOrder) => {
     try {
@@ -359,6 +360,39 @@ export default function SuppliersClient({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedPO?.id]);
 
+  const getShortDriverUrl = async (
+    poNumber: string,
+    poObj?: PurchaseOrder | null
+  ): Promise<string> => {
+    const cleanPoNumber = String(poNumber || '').trim();
+    const matchedPO = poObj || purchaseOrders.find((p) => p.id === cleanPoNumber) || null;
+    if (matchedPO) {
+      await ensurePOPersistedForDelivery(matchedPO);
+    }
+
+    const fullUrl = buildDriverDeliveryUrl(cleanPoNumber);
+    if (shortLinksCache[cleanPoNumber]) {
+      return shortLinksCache[cleanPoNumber];
+    }
+
+    try {
+      const res = await fetch('/api/shorten', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: fullUrl }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const shortUrl =
+        typeof data?.shortUrl === 'string' && data.shortUrl.trim().startsWith('http')
+          ? data.shortUrl.trim()
+          : fullUrl;
+      setShortLinksCache((prev) => ({ ...prev, [cleanPoNumber]: shortUrl }));
+      return shortUrl;
+    } catch {
+      return fullUrl;
+    }
+  };
+
   const handleCopyDriverLink = async (poOrToken?: PurchaseOrder | string | null) => {
     const poObj = typeof poOrToken === 'object' && poOrToken !== null ? poOrToken : null;
     const poNumber = poObj ? poObj.id : String(poOrToken || '').trim();
@@ -367,12 +401,11 @@ export default function SuppliersClient({
       setTimeout(() => setErrorToast(null), 3500);
       return;
     }
-    if (poObj) {
-      void ensurePOPersistedForDelivery(poObj);
-    }
     try {
-      await navigator.clipboard.writeText(buildDriverDeliveryUrl(poNumber));
-      setToastMessage('تم نسخ رابط السائق بنجاح');
+      setToastMessage('جاري تجهيز واختصار رابط السائق...');
+      const shortUrl = await getShortDriverUrl(poNumber, poObj);
+      await navigator.clipboard.writeText(shortUrl);
+      setToastMessage('تم نسخ رابط السائق المختصر بنجاح');
       setTimeout(() => setToastMessage(null), 3500);
     } catch {
       setErrorToast('تعذر النسخ التلقائي إلى الحافظة.');
@@ -386,9 +419,11 @@ export default function SuppliersClient({
       setTimeout(() => setErrorToast(null), 3500);
       return;
     }
-    void ensurePOPersistedForDelivery(po);
     try {
-      await navigator.clipboard.writeText(buildSupplierWhatsAppMessage(po.id, po.id));
+      setToastMessage('جاري تجهيز رسالة الواتساب بالرابط المختصر...');
+      const shortUrl = await getShortDriverUrl(po.id, po);
+      const message = `السلام عليكم، بخصوص طلب الشراء رقم (${po.id})، نرجو من السائق فور وصوله للمستودع فتح الرابط التالي وتصوير البضاعة لتأكيد الوصول: ${shortUrl}`;
+      await navigator.clipboard.writeText(message);
       setToastMessage('تم نسخ رسالة الواتساب للمورد بنجاح');
       setTimeout(() => setToastMessage(null), 3500);
     } catch {
