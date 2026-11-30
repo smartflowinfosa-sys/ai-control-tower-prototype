@@ -1545,6 +1545,10 @@ export default function SuppliersClient({
       cartons: number;
       unit_price: number;
       subtotal: number;
+      carton_price: number;
+      units_per_carton: number;
+      agreed_units: number;
+      received_units: number;
       vat_enabled?: boolean;
       vat_amount?: number;
       subtotal_before_vat?: number;
@@ -1595,6 +1599,10 @@ export default function SuppliersClient({
         cartons,
         unit_price: unitPrice,
         subtotal,
+        carton_price: Number(cartonPrice.toFixed(2)),
+        units_per_carton: unitsPerCarton,
+        agreed_units: totalUnits,
+        received_units: 0,
       });
     }
 
@@ -1684,7 +1692,7 @@ export default function SuppliersClient({
         uploadedReceiptUrl = uploaded.publicUrl;
       }
 
-      // 1. Insert Consolidated Multi-Item Purchase Order under ONE po_number & ONE delivery_token
+      // 1. Insert Consolidated Multi-Item Purchase Order FIRST and verify it persisted in Supabase
       const createdFromDB = await createConsolidatedPurchaseOrder({
         po_number: poNum,
         supplier_id: createPOSupplierId || undefined,
@@ -1692,16 +1700,21 @@ export default function SuppliersClient({
         status: 'PENDING_APPROVAL',
         created_by: authUser.id,
         notes: cleanNotes,
-        payment_type: createPOPaymentType,
         delivery_token: uniqueDeliveryToken,
         invoice_url: uploadedReceiptUrl,
       });
 
+      const persistedPoNum = String(createdFromDB?.po_number || createdFromDB?.id || '').trim();
+      if (!persistedPoNum) {
+        throw new Error('لم يتم تأكيد حفظ أمر الشراء في قاعدة البيانات. تم إلغاء إنشاء الدفعات لمنع السجلات المعلقة.');
+      }
+
       const createdPO: PurchaseOrder = {
         ...createdFromDB,
+        id: persistedPoNum,
         createdBy: createdFromDB.createdBy || authUser.displayName,
         createdById: authUser.id,
-        notes: cleanNotes,
+        notes: createdFromDB.notes || cleanNotes,
         payment_type: createPOPaymentType,
         delivery_token: createdFromDB.delivery_token || uniqueDeliveryToken,
         deliveryToken: createdFromDB.deliveryToken || uniqueDeliveryToken,
@@ -1719,13 +1732,13 @@ export default function SuppliersClient({
       };
       addPurchaseOrderToSession(createdPO);
 
-      // 3. Insert payment schedule rows into public.po_payments
+      // 2. Insert payment schedule rows into public.po_payments ONLY after PO persistence is confirmed
       const createdPayments: SupabasePOPayment[] = [];
       const nowIso = new Date().toISOString();
 
       if (createPOPaymentType === 'full_payment') {
         const p = await createPOPayment({
-          po_number: poNum,
+          po_number: persistedPoNum,
           supplier_id: createPOSupplierId || null,
           title: 'دفع كامل',
           amount: totalCost,
@@ -1745,7 +1758,7 @@ export default function SuppliersClient({
           ).toFixed(2)
         );
         const depPayment = await createPOPayment({
-          po_number: poNum,
+          po_number: persistedPoNum,
           supplier_id: createPOSupplierId || null,
           title: 'عربون مقدم',
           amount: depVal,
@@ -1767,7 +1780,7 @@ export default function SuppliersClient({
             ).toFixed(2)
           );
           const balPay = await createPOPayment({
-            po_number: poNum,
+            po_number: persistedPoNum,
             supplier_id: createPOSupplierId || null,
             title: inst.title.trim() || `دفعة المتبقي #${i + 1}`,
             amount: amt,
@@ -1788,7 +1801,7 @@ export default function SuppliersClient({
             ).toFixed(2)
           );
           const credPay = await createPOPayment({
-            po_number: poNum,
+            po_number: persistedPoNum,
             supplier_id: createPOSupplierId || null,
             title: inst.title.trim() || `دفعة آجل #${i + 1}`,
             amount: amt,
@@ -1800,13 +1813,15 @@ export default function SuppliersClient({
         }
       }
 
-      setPoPayments((prev) => [...prev, ...createdPayments]);
+      // 3. Immediately refresh BOTH purchaseOrders and poPayments from Supabase
+      const [freshPOs, freshPayments] = await Promise.all([
+        fetchPurchaseOrders().catch(() => null),
+        fetchPOPayments().catch(() => null),
+      ]);
 
-      // 4. Refresh PO list and check payment reminder workflow
-      const freshPOs = await fetchPurchaseOrders();
       if (freshPOs && freshPOs.length > 0) {
         const merged = (freshPOs as unknown as PurchaseOrder[]).map((p) =>
-          p.id === poNum
+          p.id === persistedPoNum
             ? {
                 ...p,
                 createdBy: p.createdBy || authUser.displayName,
@@ -1818,17 +1833,23 @@ export default function SuppliersClient({
         );
         setPurchaseOrders(merged);
       } else {
-        setPurchaseOrders((prev) => [createdPO, ...prev.filter((p) => p.id !== poNum)]);
+        setPurchaseOrders((prev) => [createdPO, ...prev.filter((p) => p.id !== persistedPoNum)]);
       }
 
-      void checkAndTriggerDuePaymentReminders({ [poNum]: createPOSupplierName }).catch(
+      if (Array.isArray(freshPayments) && freshPayments.length > 0) {
+        setPoPayments(freshPayments);
+      } else {
+        setPoPayments((prev) => [...prev, ...createdPayments]);
+      }
+
+      void checkAndTriggerDuePaymentReminders({ [persistedPoNum]: createPOSupplierName }).catch(
         console.warn
       );
 
       setIsCreatePOModalOpen(false);
       setIncludeVat(false);
       showToast(
-        `تم إصدار أمر الشراء (${poNum}) وجدولة (${toEnglishDigits(createdPayments.length)}) دفعة للمورد (${createPOSupplierName}) بنجاح!`
+        `تم إصدار أمر الشراء (${persistedPoNum}) وجدولة (${toEnglishDigits(createdPayments.length)}) دفعة للمورد (${createPOSupplierName}) بنجاح!`
       );
     } catch (err: unknown) {
       console.error('Failed to create purchase order with payment schedule:', err);
@@ -2089,9 +2110,14 @@ export default function SuppliersClient({
 
     setIsCompletingPO(true);
     try {
-      // ONLY update the Purchase Order in public.purchase_orders to status = 'completed' with received_at
+      // ONLY update the Purchase Order in public.purchase_orders to status = 'تم الاستلام' with received_quantity = quantity & received_at
       // DO NOT modify main_stock or current_stock in public.inventory_items or insert into inventory_adjustments
-      await updatePurchaseOrderStatus(poToComplete.id, 'completed', receivedTimestamp);
+      await updatePurchaseOrderDetails({
+        po_number: poToComplete.id,
+        received_quantity: receivedUnits,
+        status: 'تم الاستلام',
+        received_at: receivedTimestamp,
+      });
 
       // Immediately update local purchaseOrders state to move order from active tracker to supplier archive
       setPurchaseOrders((prev) =>
@@ -2099,9 +2125,10 @@ export default function SuppliersClient({
           p.id === poToComplete.id
             ? {
                 ...p,
-                status: 'completed' as PurchaseOrder['status'],
+                status: 'تم الاستلام' as PurchaseOrder['status'],
                 receivedAt: receivedTimestamp,
                 receivedQuantity: receivedUnits,
+                received_quantity: receivedUnits,
               }
             : p
         )
@@ -3336,25 +3363,49 @@ export default function SuppliersClient({
             (Boolean(pay.po_number) && supplierPoNumbers.has(String(pay.po_number)))
         );
 
-        const totalTransactionsValue = Number(
-          allSupplierPOs.reduce((sum, po) => sum + (Number(po.totalCost) || 0), 0).toFixed(2)
+        // 1. إجمالي قيمة التعاملات = sum(PO total_cost) + sum(unlinked payments such as رصيد افتتاحي / بدون أمر شراء)
+        const poTotalValue = allSupplierPOs.reduce(
+          (sum, po) => sum + (Number(po.totalCost) || 0),
+          0
         );
+        const unlinkedPaymentsValue = supplierPayments
+          .filter((pay) => {
+            const poRef = String(pay.po_number || '').trim();
+            return (
+              !poRef ||
+              poRef === 'دفعة عامة' ||
+              poRef === 'بدون أمر شراء' ||
+              poRef === 'GENERAL' ||
+              pay.reference_type === 'opening_balance' ||
+              pay.reference_type === 'direct_claim'
+            );
+          })
+          .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
+        const totalTransactionsValue = Number((poTotalValue + unlinkedPaymentsValue).toFixed(2));
+
+        // 2. إجمالي المدفوع = sum(amount where status is paid/مدفوعة)
         const totalPaidAmount = Number(
           supplierPayments
             .filter((pay) => pay.status === 'paid' || pay.status === 'مدفوعة')
             .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
             .toFixed(2)
         );
-        const scheduledUnpaidSum = Number(
+
+        // 3. المتبقي علينا للمورد = manual override OR (unpaid scheduled payments + POs with zero payment rows)
+        const unpaidScheduledSum = supplierPayments
+          .filter((pay) => pay.status !== 'paid' && pay.status !== 'مدفوعة')
+          .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
+        const poNumbersWithPayments = new Set(
           supplierPayments
-            .filter((pay) => pay.status === 'scheduled' || pay.status === 'مجدولة')
-            .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
-            .toFixed(2)
+            .map((pay) => String(pay.po_number || '').trim())
+            .filter(Boolean)
         );
-        const autoCalculatedBalanceOwed =
-          scheduledUnpaidSum > 0
-            ? scheduledUnpaidSum
-            : Math.max(0, Number((totalTransactionsValue - totalPaidAmount).toFixed(2)));
+        const unscheduledPOsBalance = allSupplierPOs
+          .filter((po) => !poNumbersWithPayments.has(po.id))
+          .reduce((sum, po) => sum + Math.max(0, Number(po.totalCost) || 0), 0);
+        const autoCalculatedBalanceOwed = Number(
+          (unpaidScheduledSum + unscheduledPOsBalance).toFixed(2)
+        );
 
         const manualBalanceOverride =
           localManualOverrides[currentSupplierId]?.manual_balance_due !== undefined
@@ -3367,7 +3418,7 @@ export default function SuppliersClient({
 
         // FIFO Unpaid Payments Ledger: strictly status === 'scheduled', sorted by due_date ASC (undated payments sorted after dated ones)
         const fifoUnpaidPayments = [...supplierPayments]
-          .filter((pay) => pay.status === 'scheduled' || pay.status === 'مجدولة')
+          .filter((pay) => pay.status !== 'paid' && pay.status !== 'مدفوعة')
           .sort((a, b) => {
             if (!a.due_date && !b.due_date) return 0;
             if (!a.due_date) return 1;
@@ -3379,8 +3430,18 @@ export default function SuppliersClient({
           .filter((pay) => pay.status === 'paid' || pay.status === 'مدفوعة')
           .sort((a, b) => (b.paid_at || b.due_date || '').localeCompare(a.paid_at || a.due_date || ''));
 
-        // Remaining Quantities POs: active/incomplete POs for this supplier where (quantity - COALESCE(received_quantity, 0)) > 0
-        const supplierRemainingQtyPOs = supplierActivePOs.filter((po) => {
+        // 4. كميات متبقية لنا عند المورد = sum(Math.max(0, agreed_units - received_units)) across all supplier POs
+        const supplierRemainingQtyPOs = allSupplierPOs.filter((po) => {
+          const status = (po.status || '').trim().toLowerCase();
+          const orig = (po.status || '').trim();
+          const isCompletedStatus =
+            orig === 'تم الاستلام' ||
+            orig === 'تم الاستلام بنجاح' ||
+            orig === 'مكتمل' ||
+            status === 'completed' ||
+            status === 'received' ||
+            status === 'delivered';
+          if (isCompletedStatus) return false;
           const rec =
             po.received_quantity !== undefined
               ? Number(po.received_quantity)

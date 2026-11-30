@@ -1146,6 +1146,10 @@ export interface ConsolidatedPOItemInput {
   cartons?: number;
   unit_price: number;
   subtotal: number;
+  carton_price?: number;
+  units_per_carton?: number;
+  agreed_units?: number;
+  received_units?: number;
   vat_enabled?: boolean;
   vat_amount?: number;
   subtotal_before_vat?: number;
@@ -1161,7 +1165,6 @@ export async function createConsolidatedPurchaseOrder(poData: {
   status?: string;
   created_by: string;
   notes?: string | null;
-  payment_type?: string | null;
   delivery_token?: string | null;
   invoice_url?: string | null;
 }): Promise<SupabasePurchaseOrder> {
@@ -1174,31 +1177,50 @@ export async function createConsolidatedPurchaseOrder(poData: {
   }
 
   // Clean each line's inventory code: extract "P6" from "سليف مطبوع (P6)"
+  // Store all extra metadata inside the items JSONB array
   const cleanedItems = poData.items.map((it) => {
     const raw = String(it.item_code || '').trim();
     const paren = raw.match(/\(([^()]+)\)\s*$/);
+    const cleanCode = (paren ? paren[1] : raw).trim().toUpperCase();
     return {
-      ...it,
-      item_code: (paren ? paren[1] : raw).trim().toUpperCase(),
+      item_code: cleanCode,
       item_name: it.item_name || raw,
+      quantity: it.quantity,
+      cartons: it.cartons,
+      unit_price: it.unit_price,
+      subtotal: it.subtotal,
+      ...(it.carton_price != null ? { carton_price: it.carton_price } : {}),
+      ...(it.units_per_carton != null ? { units_per_carton: it.units_per_carton } : {}),
+      agreed_units: it.agreed_units ?? it.quantity,
+      received_units: it.received_units ?? 0,
+      ...(it.vat_enabled ? { vat_enabled: true } : {}),
+      ...(it.vat_amount != null ? { vat_amount: it.vat_amount } : {}),
+      ...(it.subtotal_before_vat != null ? { subtotal_before_vat: it.subtotal_before_vat } : {}),
     };
   });
 
   const poNumber = poData.po_number || generateUniquePoNumber();
   const resolvedToken = (poData.delivery_token || '').trim() || generateDeliveryToken();
 
+  // Strictly whitelist only valid top-level columns for public.purchase_orders
+  const whitelistedPayload = {
+    po_number: poNumber,
+    supplier_id: poData.supplier_id || null,
+    status: poData.status || 'PENDING_APPROVAL',
+    created_by: creatorUserId,
+    notes: poData.notes || null,
+    delivery_token: resolvedToken,
+    invoice_url: poData.invoice_url || null,
+    items: cleanedItems,
+  };
+
   const res = await fetch('/api/purchase-orders', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      ...poData,
-      items: cleanedItems,
-      po_number: poNumber,
-      delivery_token: resolvedToken,
-    }),
+    body: JSON.stringify(whitelistedPayload),
   });
   const json = await res.json().catch(() => ({}));
-  if (!res.ok) {
+  if (!res.ok || !json?.purchaseOrder) {
     throw new Error(json?.error || 'تعذر حفظ أمر الشراء الموحّد في قاعدة البيانات');
   }
   return json.purchaseOrder as SupabasePurchaseOrder;

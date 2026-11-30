@@ -87,6 +87,10 @@ export async function POST(req: Request) {
             cartons?: number;
             unit_price?: number;
             subtotal?: number;
+            carton_price?: number;
+            units_per_carton?: number;
+            agreed_units?: number;
+            received_units?: number;
             vat_enabled?: boolean;
             vat_amount?: number;
             subtotal_before_vat?: number;
@@ -105,6 +109,10 @@ export async function POST(req: Request) {
               cartons: it?.cartons != null ? Number(it.cartons) : undefined,
               unit_price: unitPrice,
               subtotal,
+              ...(it?.carton_price != null ? { carton_price: Number(it.carton_price) } : {}),
+              ...(it?.units_per_carton != null ? { units_per_carton: Number(it.units_per_carton) } : {}),
+              agreed_units: it?.agreed_units != null ? Number(it.agreed_units) : qty,
+              received_units: it?.received_units != null ? Number(it.received_units) : 0,
               ...(it?.vat_enabled ? { vat_enabled: true } : {}),
               ...(it?.vat_amount != null ? { vat_amount: Number(it.vat_amount) } : {}),
               ...(it?.subtotal_before_vat != null
@@ -159,38 +167,7 @@ export async function POST(req: Request) {
           ? delivery_token.trim()
           : '') || crypto.randomUUID().replace(/-/g, '').slice(0, 16);
       const cleanNotes = typeof notes === 'string' ? notes.trim() || null : null;
-      const cleanPaymentType =
-        typeof payment_type === 'string' ? payment_type.trim() || null : null;
       const poStatus = String(status || 'PENDING_APPROVAL').trim() || 'PENDING_APPROVAL';
-
-      // Insert one row per item sharing the exact same po_number, supplier_id, status, created_by
-      const insertRows = normalizedItems.map((it) => ({
-        po_number: unifiedPoNumber,
-        supplier_id: supplier_id || null,
-        inventory_item_code: resolveDbCode(it.item_code),
-        quantity: it.quantity,
-        total_cost: it.subtotal,
-        status: poStatus,
-        created_by: userId,
-      }));
-
-      const { data: insertedRows, error: insertErr } = await supabaseAdmin
-        .from('purchase_orders')
-        .insert(insertRows)
-        .select('po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at');
-
-      if (insertErr || !insertedRows) {
-        console.error('[POST /api/purchase-orders] Multi-item insert error:', insertErr);
-        return NextResponse.json(
-          { error: `تعذر حفظ أمر الشراء الموحّد في Supabase: ${insertErr?.message || 'Unknown error'}` },
-          { status: 500 }
-        );
-      }
-
-      // Best-effort update of optional columns (delivery_token, notes, payment_type, items JSONB)
-      const optionalPatch: Record<string, unknown> = {
-        delivery_token: sharedToken,
-      };
       const customItemNames = normalizedItems
         .filter((it) => !resolveDbCode(it.item_code))
         .map((it) => it.item_name);
@@ -200,28 +177,69 @@ export async function POST(req: Request) {
               .filter(Boolean)
               .join(' | ')
           : cleanNotes;
-      if (notesWithCustom) optionalPatch.notes = notesWithCustom;
-      if (cleanPaymentType) optionalPatch.payment_type = cleanPaymentType;
       const cleanInvoiceUrl =
         typeof body?.invoice_url === 'string' && body.invoice_url.trim()
           ? body.invoice_url.trim()
           : null;
-      if (cleanInvoiceUrl) optionalPatch.invoice_url = cleanInvoiceUrl;
 
-      await supabaseAdmin
+      // Insert one row per item using ONLY strictly whitelisted columns in public.purchase_orders
+      const insertRows = normalizedItems.map((it) => ({
+        po_number: unifiedPoNumber,
+        supplier_id: supplier_id || null,
+        inventory_item_code: resolveDbCode(it.item_code),
+        quantity: it.quantity,
+        total_cost: it.subtotal,
+        status: poStatus,
+        created_by: userId,
+        invoice_url: cleanInvoiceUrl,
+        delivery_token: sharedToken,
+        items: normalizedItems,
+        notes: notesWithCustom,
+      }));
+
+      let { data: insertedRows, error: insertErr } = await supabaseAdmin
         .from('purchase_orders')
-        .update({ ...optionalPatch, items: normalizedItems })
-        .eq('po_number', unifiedPoNumber)
-        .then(async (res) => {
-          if (res.error) {
-            // Retry without `items` JSONB if column not migrated yet
-            await supabaseAdmin
-              .from('purchase_orders')
-              .update(optionalPatch)
-              .eq('po_number', unifiedPoNumber)
-              .then(() => undefined, () => undefined);
-          }
-        }, () => undefined);
+        .insert(insertRows)
+        .select('po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at');
+
+      if (insertErr && /column .* does not exist/i.test(insertErr.message || '')) {
+        // Fallback to minimal guaranteed base columns if optional columns are not yet migrated
+        const baseInsertRows = normalizedItems.map((it) => ({
+          po_number: unifiedPoNumber,
+          supplier_id: supplier_id || null,
+          inventory_item_code: resolveDbCode(it.item_code),
+          quantity: it.quantity,
+          total_cost: it.subtotal,
+          status: poStatus,
+          created_by: userId,
+        }));
+        const retry = await supabaseAdmin
+          .from('purchase_orders')
+          .insert(baseInsertRows)
+          .select('po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at');
+        insertedRows = retry.data;
+        insertErr = retry.error;
+
+        if (!insertErr && insertedRows && insertedRows.length > 0) {
+          await supabaseAdmin
+            .from('purchase_orders')
+            .update({
+              delivery_token: sharedToken,
+              ...(notesWithCustom ? { notes: notesWithCustom } : {}),
+              ...(cleanInvoiceUrl ? { invoice_url: cleanInvoiceUrl } : {}),
+            })
+            .eq('po_number', unifiedPoNumber)
+            .then(() => undefined, () => undefined);
+        }
+      }
+
+      if (insertErr || !insertedRows || insertedRows.length === 0) {
+        console.error('[POST /api/purchase-orders] Multi-item insert error:', insertErr);
+        return NextResponse.json(
+          { error: `تعذر حفظ أمر الشراء الموحّد في Supabase: ${insertErr?.message || 'لم يتم إدراج أي سجل'}` },
+          { status: 500 }
+        );
+      }
 
       // Resolve supplier name
       let resolvedSupplierName = 'المورد المعتمد';
@@ -271,7 +289,6 @@ export async function POST(req: Request) {
         createdBy: fallbackName,
         createdById: userId,
         notes: notesWithCustom,
-        payment_type: cleanPaymentType,
         ...(cleanInvoiceUrl ? { invoiceUrl: cleanInvoiceUrl, invoice_url: cleanInvoiceUrl } : {}),
         delivery_token: sharedToken,
         deliveryToken: sharedToken,
