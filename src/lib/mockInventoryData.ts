@@ -73,6 +73,9 @@ export interface PurchaseOrderLineItem {
   cartons?: number;
   unitPrice?: number;
   subtotal?: number;
+  vat_enabled?: boolean;
+  vat_amount?: number;
+  subtotal_before_vat?: number;
 }
 
 export interface PurchaseOrder {

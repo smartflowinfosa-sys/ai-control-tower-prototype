@@ -1146,6 +1146,9 @@ export interface ConsolidatedPOItemInput {
   cartons?: number;
   unit_price: number;
   subtotal: number;
+  vat_enabled?: boolean;
+  vat_amount?: number;
+  subtotal_before_vat?: number;
 }
 
 /**
@@ -1160,6 +1163,7 @@ export async function createConsolidatedPurchaseOrder(poData: {
   notes?: string | null;
   payment_type?: string | null;
   delivery_token?: string | null;
+  invoice_url?: string | null;
 }): Promise<SupabasePurchaseOrder> {
   const creatorUserId = (poData.created_by || '').trim();
   if (!creatorUserId) {
@@ -1169,6 +1173,17 @@ export async function createConsolidatedPurchaseOrder(poData: {
     throw new Error('يرجى إضافة صنف واحد على الأقل إلى أمر الشراء');
   }
 
+  // Clean each line's inventory code: extract "P6" from "سليف مطبوع (P6)"
+  const cleanedItems = poData.items.map((it) => {
+    const raw = String(it.item_code || '').trim();
+    const paren = raw.match(/\(([^()]+)\)\s*$/);
+    return {
+      ...it,
+      item_code: (paren ? paren[1] : raw).trim().toUpperCase(),
+      item_name: it.item_name || raw,
+    };
+  });
+
   const poNumber = poData.po_number || generateUniquePoNumber();
   const resolvedToken = (poData.delivery_token || '').trim() || generateDeliveryToken();
 
@@ -1177,6 +1192,7 @@ export async function createConsolidatedPurchaseOrder(poData: {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       ...poData,
+      items: cleanedItems,
       po_number: poNumber,
       delivery_token: resolvedToken,
     }),

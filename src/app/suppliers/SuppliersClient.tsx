@@ -492,25 +492,6 @@ export default function SuppliersClient({
   const [supPayAttachmentFile, setSupPayAttachmentFile] = useState<File | null>(null);
   const [isSavingSupplierPayment, setIsSavingSupplierPayment] = useState<boolean>(false);
 
-  // Split into Installments ("تقسيط") Modal State
-  interface SplitInstallmentDraft {
-    title: string;
-    amountStr: string;
-    dueDate: string;
-    noDueDate: boolean;
-    paymentMethod: string;
-  }
-  const [paymentToSplit, setPaymentToSplit] = useState<SupabasePOPayment | null>(null);
-  const [splitMode, setSplitMode] = useState<'carve_one' | 'split_n'>('carve_one');
-  const [carveAmountStr, setCarveAmountStr] = useState<string>('');
-  const [carveTitle, setCarveTitle] = useState<string>('');
-  const [carveDueDate, setCarveDueDate] = useState<string>('');
-  const [carveNoDueDate, setCarveNoDueDate] = useState<boolean>(false);
-  const [carvePaymentMethod, setCarvePaymentMethod] = useState<string>('غير محدد بعد (مرن)');
-  const [splitCount, setSplitCount] = useState<number>(2);
-  const [splitRows, setSplitRows] = useState<SplitInstallmentDraft[]>([]);
-  const [isSplittingPayment, setIsSplittingPayment] = useState<boolean>(false);
-
   // Create Purchase Order Modal State (Multi-Item Consolidated PO + 3 Payment Methods)
   interface OrderItemDraft {
     rowId: string;
@@ -521,6 +502,7 @@ export default function SuppliersClient({
     unitPriceStr: string;
   }
   const [isCreatePOModalOpen, setIsCreatePOModalOpen] = useState<boolean>(false);
+  const [includeVat, setIncludeVat] = useState<boolean>(false);
   const [createPOSupplierId, setCreatePOSupplierId] = useState<string>('');
   const [createPOSupplierName, setCreatePOSupplierName] = useState<string>('');
   const [orderItems, setOrderItems] = useState<OrderItemDraft[]>([]);
@@ -939,212 +921,6 @@ export default function SuppliersClient({
       showError(err instanceof Error ? err.message : 'تعذر حفظ الدفعة المجدولة للمورد.');
     } finally {
       setIsSavingSupplierPayment(false);
-    }
-  };
-
-  const buildEqualInstallmentRows = (
-    pay: SupabasePOPayment,
-    count: number
-  ): SplitInstallmentDraft[] => {
-    const n = Math.max(2, Math.min(12, count));
-    const total = Number(pay.amount) || 0;
-    const basePart = Math.floor((total / n) * 100) / 100;
-    const rows: SplitInstallmentDraft[] = [];
-    let acc = 0;
-    for (let i = 0; i < n; i++) {
-      const isLast = i === n - 1;
-      const amt = isLast ? Number((total - acc).toFixed(2)) : Number(basePart.toFixed(2));
-      acc = Number((acc + amt).toFixed(2));
-      rows.push({
-        title: `${pay.title} — قسط #${i + 1}`,
-        amountStr: String(amt),
-        dueDate: i === 0 && pay.due_date ? pay.due_date : '',
-        noDueDate: i === 0 ? !pay.due_date : true,
-        paymentMethod: pay.payment_method || 'غير محدد بعد (مرن)',
-      });
-    }
-    return rows;
-  };
-
-  const handleOpenSplitPaymentModal = (pay: SupabasePOPayment) => {
-    const half = Number(((Number(pay.amount) || 0) / 2).toFixed(2));
-    setPaymentToSplit(pay);
-    setSplitMode('carve_one');
-    setCarveAmountStr(String(half));
-    setCarveTitle(`${pay.title} (دفعة مقطوعة)`);
-    setCarveDueDate(pay.due_date || '');
-    setCarveNoDueDate(!pay.due_date);
-    setCarvePaymentMethod(pay.payment_method || 'غير محدد بعد (مرن)');
-    setSplitCount(2);
-    setSplitRows(buildEqualInstallmentRows(pay, 2));
-  };
-
-  const handleConfirmSplitPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!paymentToSplit || isSplittingPayment) return;
-    const origAmount = Number(paymentToSplit.amount) || 0;
-
-    const inheritedRefType =
-      paymentToSplit.reference_type ||
-      (String(paymentToSplit.title || '').includes('رصيد افتتاحي') ||
-      String(paymentToSplit.po_number || '').includes('رصيد افتتاحي')
-        ? 'opening_balance'
-        : !paymentToSplit.po_number ||
-          paymentToSplit.po_number === 'دفعة عامة' ||
-          paymentToSplit.po_number === 'بدون أمر شراء'
-        ? 'direct_claim'
-        : 'po');
-    const inheritedPoNumber =
-      inheritedRefType === 'opening_balance' || inheritedRefType === 'direct_claim'
-        ? null
-        : paymentToSplit.po_number;
-
-    setIsSplittingPayment(true);
-    try {
-      if (splitMode === 'carve_one') {
-        const carveVal = parseFloat(
-          String(carveAmountStr)
-            .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-            .trim()
-        );
-        if (isNaN(carveVal) || carveVal <= 0 || carveVal >= origAmount) {
-          showError(
-            `قيمة القسط المقتطع يجب أن تكون أكبر من الصفر وأقل من المبلغ الأصلي (${toEnglishDigits(origAmount.toLocaleString('en-US'))} ر.س).`
-          );
-          setIsSplittingPayment(false);
-          return;
-        }
-        if (!carveNoDueDate && !carveDueDate) {
-          showError('يرجى تحديد تاريخ الاستحقاق للقسط المقتطع أو اختيار بدون تاريخ محدد.');
-          setIsSplittingPayment(false);
-          return;
-        }
-
-        const remainingAmount = Number((origAmount - carveVal).toFixed(2));
-        const resolvedCarveDueDate: string | null = carveNoDueDate ? null : carveDueDate;
-
-        // 1. Insert the carved-out installment row
-        const carvedCreated = await createPOPayment({
-          po_number: inheritedPoNumber,
-          supplier_id: paymentToSplit.supplier_id || selectedProfileSupplier?.id || null,
-          title: carveTitle.trim() || `${paymentToSplit.title} (قسط مقتطع)`,
-          amount: Number(carveVal.toFixed(2)),
-          due_date: resolvedCarveDueDate,
-          status: 'scheduled',
-          notes: paymentToSplit.notes || undefined,
-          reference_type: inheritedRefType,
-          payment_method: carvePaymentMethod || null,
-          attachment_url: paymentToSplit.attachment_url || null,
-        });
-
-        // 2. Update the original row's amount to the remaining balance
-        const updatedOrig = await updatePOPayment(paymentToSplit.id, {
-          amount: remainingAmount,
-        });
-
-        setPoPayments((prev) => [
-          ...prev.map((p) =>
-            p.id === paymentToSplit.id
-              ? { ...p, ...updatedOrig, amount: remainingAmount }
-              : p
-          ),
-          {
-            ...carvedCreated,
-            po_number: inheritedPoNumber,
-            reference_type: inheritedRefType,
-            payment_method: carvePaymentMethod || null,
-            attachment_url: paymentToSplit.attachment_url || null,
-          },
-        ]);
-
-        showToast(
-          `تم اقتطاع قسط بقيمة ${toEnglishDigits(carveVal.toLocaleString('en-US'))} ر.س وتحديث الرصيد المتبقي إلى ${toEnglishDigits(remainingAmount.toLocaleString('en-US'))} ر.س بنجاح`
-        );
-        setPaymentToSplit(null);
-      } else {
-        // Mode B: Split into N Installments replacing the original row
-        const parsedRows: Array<{
-          title: string;
-          amount: number;
-          due_date: string | null;
-          payment_method: string | null;
-        }> = [];
-
-        for (let i = 0; i < splitRows.length; i++) {
-          const r = splitRows[i];
-          const amt = parseFloat(
-            String(r.amountStr)
-              .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-              .trim()
-          );
-          if (isNaN(amt) || amt <= 0) {
-            showError(`يرجى إدخال مبلغ صحيح للقسط رقم (${i + 1}).`);
-            setIsSplittingPayment(false);
-            return;
-          }
-          if (!r.noDueDate && !r.dueDate) {
-            showError(`يرجى تحديد تاريخ استحقاق أو اختيار "بدون" للقسط رقم (${i + 1}).`);
-            setIsSplittingPayment(false);
-            return;
-          }
-          parsedRows.push({
-            title: r.title.trim() || `${paymentToSplit.title} — قسط #${i + 1}`,
-            amount: Number(amt.toFixed(2)),
-            due_date: r.noDueDate ? null : r.dueDate,
-            payment_method: r.paymentMethod || null,
-          });
-        }
-
-        const sumInstallments = Number(
-          parsedRows.reduce((s, r) => s + r.amount, 0).toFixed(2)
-        );
-        if (Math.abs(sumInstallments - origAmount) > 0.05) {
-          showError(
-            `مجموع الأقساط (${toEnglishDigits(sumInstallments.toLocaleString('en-US'))} ر.س) يجب أن يساوي المبلغ الأصلي (${toEnglishDigits(origAmount.toLocaleString('en-US'))} ر.س).`
-          );
-          setIsSplittingPayment(false);
-          return;
-        }
-
-        const createdInstallments: SupabasePOPayment[] = [];
-        for (const row of parsedRows) {
-          const created = await createPOPayment({
-            po_number: inheritedPoNumber,
-            supplier_id: paymentToSplit.supplier_id || selectedProfileSupplier?.id || null,
-            title: row.title,
-            amount: row.amount,
-            due_date: row.due_date,
-            status: 'scheduled',
-            notes: paymentToSplit.notes || undefined,
-            reference_type: inheritedRefType,
-            payment_method: row.payment_method,
-            attachment_url: paymentToSplit.attachment_url || null,
-          });
-          createdInstallments.push({
-            ...created,
-            po_number: inheritedPoNumber,
-            reference_type: inheritedRefType,
-            payment_method: row.payment_method,
-            attachment_url: paymentToSplit.attachment_url || null,
-          });
-        }
-
-        await deletePOPayment(paymentToSplit.id);
-
-        setPoPayments((prev) => [
-          ...prev.filter((p) => p.id !== paymentToSplit.id),
-          ...createdInstallments,
-        ]);
-
-        showToast(
-          `تم تقسيم الدفعة إلى (${toEnglishDigits(createdInstallments.length)}) أقساط مجدولة بنجاح`
-        );
-        setPaymentToSplit(null);
-      }
-    } catch (err: unknown) {
-      showError(err instanceof Error ? err.message : 'تعذر تنفيذ تقسيط الدفعة.');
-    } finally {
-      setIsSplittingPayment(false);
     }
   };
 
@@ -1640,6 +1416,7 @@ export default function SuppliersClient({
 
     setCreatePOSupplierId(resolvedSupplierId);
     setCreatePOSupplierName(resolvedSupplierName);
+    setIncludeVat(false);
     setOrderItems([
       {
         rowId: `row-${Date.now()}-0`,
@@ -1761,18 +1538,23 @@ export default function SuppliersClient({
       return;
     }
 
-    const preparedItems: Array<{
+    const rawPreparedItems: Array<{
       item_code: string;
       item_name: string;
       quantity: number;
       cartons: number;
       unit_price: number;
       subtotal: number;
+      vat_enabled?: boolean;
+      vat_amount?: number;
+      subtotal_before_vat?: number;
     }> = [];
 
     for (let idx = 0; idx < orderItems.length; idx++) {
       const row = orderItems[idx];
-      const code = String(row.itemCode || '').trim().toUpperCase();
+      const rawCodeText = String(row.itemCode || '').trim();
+      const parenMatch = rawCodeText.match(/\(([^()]+)\)\s*$/);
+      const code = (parenMatch ? parenMatch[1] : rawCodeText).trim().toUpperCase();
       const unitsPerCarton = getUnitsPerCartonForCode(code);
       const cartonPrice = parseFloat(
         String(row.unitPriceStr)
@@ -1789,6 +1571,7 @@ export default function SuppliersClient({
         showError(`يرجى التحقق من الصنف والكمية وسعر الكرتون في البند رقم (${idx + 1}).`);
         return;
       }
+      // Items not found in inventory_items are saved with a null inventory_item_code (name kept in items JSONB)
       const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === code);
       const cartons = isCartonMode
         ? enteredQty
@@ -1805,7 +1588,7 @@ export default function SuppliersClient({
           ? Number((cartonPrice / unitsPerCarton).toFixed(4))
           : Number(cartonPrice.toFixed(4));
 
-      preparedItems.push({
+      rawPreparedItems.push({
         item_code: code,
         item_name: inv?.item_name_ar || code,
         quantity: totalUnits,
@@ -1815,9 +1598,28 @@ export default function SuppliersClient({
       });
     }
 
-    const totalCost = Number(
-      preparedItems.reduce((sum, it) => sum + it.subtotal, 0).toFixed(2)
+    const subtotalBeforeVat = Number(
+      rawPreparedItems.reduce((sum, it) => sum + it.subtotal, 0).toFixed(2)
     );
+    const vatAmount = includeVat ? Number((subtotalBeforeVat * 0.15).toFixed(2)) : 0;
+    const totalCost = Number((subtotalBeforeVat + vatAmount).toFixed(2));
+
+    let runningVatTotal = 0;
+    const preparedItems = rawPreparedItems.map((it, idx) => {
+      if (!includeVat) return it;
+      const isLast = idx === rawPreparedItems.length - 1;
+      const rowWithVat = isLast
+        ? Number((totalCost - runningVatTotal).toFixed(2))
+        : Number((it.subtotal * 1.15).toFixed(2));
+      runningVatTotal = Number((runningVatTotal + rowWithVat).toFixed(2));
+      return {
+        ...it,
+        subtotal: rowWithVat,
+        vat_enabled: true,
+        vat_amount: vatAmount,
+        subtotal_before_vat: subtotalBeforeVat,
+      };
+    });
     const todayStr = new Date().toISOString().split('T')[0];
 
     // Validate selected payment method and due dates (allowing "بدون" / noDueDate)
@@ -1871,6 +1673,17 @@ export default function SuppliersClient({
       const uniqueDeliveryToken = generateDeliveryToken();
       const cleanNotes = createPONotes.trim() || null;
 
+      // 0. Upload optional attached invoice/receipt first so it is saved as invoice_url and on po_payments
+      let uploadedReceiptUrl: string | null = null;
+      if (
+        createPOReceiptFile &&
+        ((createPOPaymentType === 'full_payment' && createPOFullPaidNow) ||
+          (createPOPaymentType === 'deposit_and_balance' && createPODepositPaidNow))
+      ) {
+        const uploaded = await uploadProcurementReceipt(createPOReceiptFile, poNum);
+        uploadedReceiptUrl = uploaded.publicUrl;
+      }
+
       // 1. Insert Consolidated Multi-Item Purchase Order under ONE po_number & ONE delivery_token
       const createdFromDB = await createConsolidatedPurchaseOrder({
         po_number: poNum,
@@ -1881,6 +1694,7 @@ export default function SuppliersClient({
         notes: cleanNotes,
         payment_type: createPOPaymentType,
         delivery_token: uniqueDeliveryToken,
+        invoice_url: uploadedReceiptUrl,
       });
 
       const createdPO: PurchaseOrder = {
@@ -1898,20 +1712,12 @@ export default function SuppliersClient({
           cartons: it.cartons,
           unitPrice: it.unit_price,
           subtotal: it.subtotal,
+          ...(it.vat_enabled ? { vat_enabled: true } : {}),
+          ...(it.vat_amount != null ? { vat_amount: it.vat_amount } : {}),
+          ...(it.subtotal_before_vat != null ? { subtotal_before_vat: it.subtotal_before_vat } : {}),
         })),
       };
       addPurchaseOrderToSession(createdPO);
-
-      // 2. Upload and compress optional receipt if full payment or deposit is paid now
-      let uploadedReceiptUrl: string | null = null;
-      if (
-        createPOReceiptFile &&
-        ((createPOPaymentType === 'full_payment' && createPOFullPaidNow) ||
-          (createPOPaymentType === 'deposit_and_balance' && createPODepositPaidNow))
-      ) {
-        const uploaded = await uploadProcurementReceipt(createPOReceiptFile, poNum);
-        uploadedReceiptUrl = uploaded.publicUrl;
-      }
 
       // 3. Insert payment schedule rows into public.po_payments
       const createdPayments: SupabasePOPayment[] = [];
@@ -2020,6 +1826,7 @@ export default function SuppliersClient({
       );
 
       setIsCreatePOModalOpen(false);
+      setIncludeVat(false);
       showToast(
         `تم إصدار أمر الشراء (${poNum}) وجدولة (${toEnglishDigits(createdPayments.length)}) دفعة للمورد (${createPOSupplierName}) بنجاح!`
       );
@@ -4928,16 +4735,6 @@ export default function SuppliersClient({
 
                                         <button
                                           type="button"
-                                          onClick={() => handleOpenSplitPaymentModal(pay)}
-                                          className="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-100 text-[11px] font-extrabold border border-amber-300/45 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                                          title="تقسيط المبلغ أو اقتطاع دفعة منه"
-                                        >
-                                          <Layers className="w-3 h-3 text-amber-300" />
-                                          <span>تقسيط</span>
-                                        </button>
-
-                                        <button
-                                          type="button"
                                           onClick={() => {
                                             setEditingSupplierPaymentId(pay.id);
                                             const resolvedRefType: 'opening_balance' | 'direct_claim' | 'po' =
@@ -5654,6 +5451,11 @@ export default function SuppliersClient({
                     <span className="font-extrabold text-white text-sm sm:text-base font-mono mt-1" dir="ltr" lang="en">
                       {toEnglishDigits(selectedPO.totalCost)} <span className="text-[10px] font-sans text-white/70">{lang === 'en' ? 'SAR' : 'ر.س'}</span>
                     </span>
+                    {Array.isArray(selectedPO.items) && selectedPO.items.some((it) => it.vat_enabled) && (
+                      <span className="mt-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-teal-500/20 border border-teal-300/35 text-teal-200">
+                        شامل ضريبة VAT 15%
+                      </span>
+                    )}
                   </div>
 
                   {/* 6. Status */}
@@ -7154,360 +6956,6 @@ export default function SuppliersClient({
         );
       })()}
 
-      {/* Modal: Split Unpaid Payment into Installments ("تقسيط الدفعة") */}
-      {paymentToSplit && (() => {
-        const origAmount = Number(paymentToSplit.amount) || 0;
-        const parsedCarve = parseFloat(
-          String(carveAmountStr)
-            .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-            .trim()
-        );
-        const validCarve = !isNaN(parsedCarve) && parsedCarve > 0 ? parsedCarve : 0;
-        const remainingAfterCarve = Math.max(0, Number((origAmount - validCarve).toFixed(2)));
-        const splitSum = Number(
-          splitRows
-            .reduce((s, r) => {
-              const v = parseFloat(
-                String(r.amountStr)
-                  .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-                  .trim()
-              );
-              return s + (!isNaN(v) && v >= 0 ? v : 0);
-            }, 0)
-            .toFixed(2)
-        );
-
-        return (
-          <div className="fixed inset-0 z-[92] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in">
-            <div className="font-sans bg-zinc-950/95 rounded-3xl w-full max-w-2xl max-h-[90vh] overflow-y-auto p-6 space-y-4 text-white border border-amber-400/40 shadow-[0_24px_70px_rgba(0,0,0,0.85)]">
-              <div className="flex items-center justify-between border-b border-white/15 pb-3">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-amber-300">
-                    <Layers className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h4 className="text-base font-extrabold text-white">
-                      تقسيط وجدولة الرصيد المستحق
-                    </h4>
-                    <p className="text-xs font-mono text-amber-200" dir="ltr">
-                      {paymentToSplit.title} • إجمالي البند: {toEnglishDigits(origAmount.toLocaleString('en-US'))} ر.س
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setPaymentToSplit(null)}
-                  disabled={isSplittingPayment}
-                  className="text-white/60 hover:text-white bg-white/10 p-1.5 rounded-full cursor-pointer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* Mode Selector */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setSplitMode('carve_one')}
-                  className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
-                    splitMode === 'carve_one'
-                      ? 'bg-amber-500/25 border-amber-300/60 text-white shadow-sm'
-                      : 'bg-white/5 border-white/15 text-white/70 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-extrabold">1. اقتطاع قسط محدد من الرصيد</div>
-                  <div className="text-[11px] text-white/65 mt-0.5">
-                    تخصيص مبلغ معين كدفعة مستقلة وإبقاء الباقي في الرصيد الأصلي
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSplitMode('split_n');
-                    if (splitRows.length < 2) {
-                      setSplitRows(buildEqualInstallmentRows(paymentToSplit, splitCount));
-                    }
-                  }}
-                  className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
-                    splitMode === 'split_n'
-                      ? 'bg-teal-500/25 border-teal-300/60 text-white shadow-sm'
-                      : 'bg-white/5 border-white/15 text-white/70 hover:text-white hover:bg-white/10'
-                  }`}
-                >
-                  <div className="font-extrabold">2. تقسيم المبلغ إلى عدة أقساط</div>
-                  <div className="text-[11px] text-white/65 mt-0.5">
-                    توزيع الرصيد بالكامل على عدد أقساط (2 إلى 12 قسط)
-                  </div>
-                </button>
-              </div>
-
-              <form onSubmit={handleConfirmSplitPayment} className="space-y-4 text-xs">
-                {splitMode === 'carve_one' ? (
-                  <div className="bg-black/40 border border-amber-400/30 rounded-2xl p-4 space-y-3.5">
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <label className="font-bold text-white/85 block">بيان القسط المقتطع:</label>
-                        <input
-                          type="text"
-                          required
-                          value={carveTitle}
-                          onChange={(e) => setCarveTitle(e.target.value)}
-                          className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white text-xs outline-none focus:border-amber-400"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="font-bold text-amber-200 block">
-                          مبلغ القسط المراد اقتطاعه (ر.س):
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          lang="en"
-                          dir="ltr"
-                          required
-                          value={carveAmountStr}
-                          onChange={(e) =>
-                            setCarveAmountStr(sanitizeEnglishNumericInput(e.target.value, true))
-                          }
-                          className="w-full bg-white/10 border border-amber-300/45 rounded-xl px-3 py-2 text-white font-mono text-xs font-extrabold outline-none focus:border-amber-300"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <label className="font-bold text-white/85 block">طريقة الدفع للقسط:</label>
-                        <select
-                          value={carvePaymentMethod}
-                          onChange={(e) => setCarvePaymentMethod(e.target.value)}
-                          className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white text-xs outline-none focus:border-amber-400 cursor-pointer"
-                        >
-                          <option value="غير محدد بعد (مرن)" className="bg-slate-900 text-white">غير محدد بعد (مرن)</option>
-                          <option value="تحويل بنكي" className="bg-slate-900 text-white">تحويل بنكي</option>
-                          <option value="كاش" className="bg-slate-900 text-white">كاش</option>
-                          <option value="شيك" className="bg-slate-900 text-white">شيك</option>
-                          <option value="دفعات مجدولة" className="bg-slate-900 text-white">دفعات مجدولة</option>
-                        </select>
-                      </div>
-
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between gap-1">
-                          <label className="font-bold text-white/85 block">تاريخ استحقاق القسط:</label>
-                          <label className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-200 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={carveNoDueDate}
-                              onChange={(e) => {
-                                setCarveNoDueDate(e.target.checked);
-                                if (e.target.checked) setCarveDueDate('');
-                              }}
-                              className="w-3.5 h-3.5 rounded accent-amber-400 cursor-pointer"
-                            />
-                            <span>بدون تاريخ محدد</span>
-                          </label>
-                        </div>
-                        {carveNoDueDate ? (
-                          <div className="w-full bg-white/5 border border-white/15 rounded-xl px-3 py-2 text-white/60 text-xs font-bold">
-                            بدون تاريخ محدد
-                          </div>
-                        ) : (
-                          <CleanRtlDateInput
-                            value={carveDueDate}
-                            onChange={setCarveDueDate}
-                            required={!carveNoDueDate}
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="rounded-xl bg-amber-500/10 border border-amber-400/30 p-3 flex items-center justify-between">
-                      <span className="text-white/80 font-bold">الرصيد المتبقي بعد اقتطاع هذا القسط:</span>
-                      <span className="font-mono text-sm font-extrabold text-amber-200" dir="ltr">
-                        {toEnglishDigits(remainingAfterCarve.toLocaleString('en-US'))} ر.س
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="bg-black/40 border border-teal-400/30 rounded-2xl p-4 space-y-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/15 pb-3">
-                      <div className="flex items-center gap-2">
-                        <label className="font-extrabold text-teal-200">عدد الأقساط (2 إلى 12):</label>
-                        <select
-                          value={splitCount}
-                          onChange={(e) => {
-                            const nextCount = Number(e.target.value) || 2;
-                            setSplitCount(nextCount);
-                            setSplitRows(buildEqualInstallmentRows(paymentToSplit, nextCount));
-                          }}
-                          className="bg-white/10 border border-white/20 rounded-xl px-3 py-1.5 text-white font-mono font-bold text-xs outline-none focus:border-teal-400 cursor-pointer"
-                        >
-                          {[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map((n) => (
-                            <option key={`split-n-${n}`} value={n} className="bg-slate-900 text-white">
-                              {toEnglishDigits(n)} أقساط
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="text-xs font-mono" dir="ltr">
-                        <span className="text-white/70">مجموع الأقساط: </span>
-                        <strong
-                          className={
-                            Math.abs(splitSum - origAmount) <= 0.05
-                              ? 'text-emerald-300'
-                              : 'text-rose-300'
-                          }
-                        >
-                          {toEnglishDigits(splitSum.toLocaleString('en-US'))} /{' '}
-                          {toEnglishDigits(origAmount.toLocaleString('en-US'))} ر.س
-                        </strong>
-                      </div>
-                    </div>
-
-                    <div className="space-y-2.5 max-h-72 overflow-y-auto pr-1">
-                      {splitRows.map((row, idx) => (
-                        <div
-                          key={`split-row-${idx}`}
-                          className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end bg-white/[0.04] border border-white/15 rounded-xl p-2.5"
-                        >
-                          <div className="sm:col-span-3 space-y-1">
-                            <label className="text-[11px] text-white/70 block">بيان القسط:</label>
-                            <input
-                              type="text"
-                              required
-                              value={row.title}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setSplitRows((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, title: val } : r))
-                                );
-                              }}
-                              className="w-full bg-white/10 border border-white/20 rounded-lg px-2.5 py-1.5 text-white text-xs outline-none"
-                            />
-                          </div>
-
-                          <div className="sm:col-span-3 space-y-1">
-                            <label className="text-[11px] text-white/70 block">المبلغ (ر.س):</label>
-                            <input
-                              type="text"
-                              inputMode="decimal"
-                              lang="en"
-                              dir="ltr"
-                              required
-                              value={row.amountStr}
-                              onChange={(e) => {
-                                const val = sanitizeEnglishNumericInput(e.target.value, true);
-                                setSplitRows((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, amountStr: val } : r))
-                                );
-                              }}
-                              className="w-full bg-white/10 border border-white/20 rounded-lg px-2.5 py-1.5 text-white font-mono text-xs outline-none"
-                            />
-                          </div>
-
-                          <div className="sm:col-span-3 space-y-1">
-                            <label className="text-[11px] text-white/70 block">طريقة الدفع:</label>
-                            <select
-                              value={row.paymentMethod}
-                              onChange={(e) => {
-                                const val = e.target.value;
-                                setSplitRows((prev) =>
-                                  prev.map((r, i) => (i === idx ? { ...r, paymentMethod: val } : r))
-                                );
-                              }}
-                              className="w-full bg-white/10 border border-white/20 rounded-lg px-2 py-1.5 text-white text-xs outline-none cursor-pointer"
-                            >
-                              <option value="غير محدد بعد (مرن)" className="bg-slate-900 text-white">غير محدد بعد (مرن)</option>
-                              <option value="تحويل بنكي" className="bg-slate-900 text-white">تحويل بنكي</option>
-                              <option value="كاش" className="bg-slate-900 text-white">كاش</option>
-                              <option value="شيك" className="bg-slate-900 text-white">شيك</option>
-                              <option value="دفعات مجدولة" className="bg-slate-900 text-white">دفعات مجدولة</option>
-                            </select>
-                          </div>
-
-                          <div className="sm:col-span-3 space-y-1">
-                            <div className="flex items-center justify-between gap-1">
-                              <label className="text-[11px] text-white/70 block">الاستحقاق:</label>
-                              <label className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-200 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={row.noDueDate}
-                                  onChange={(e) => {
-                                    const checked = e.target.checked;
-                                    setSplitRows((prev) =>
-                                      prev.map((r, i) =>
-                                        i === idx
-                                          ? { ...r, noDueDate: checked, dueDate: checked ? '' : r.dueDate }
-                                          : r
-                                      )
-                                    );
-                                  }}
-                                  className="w-3 h-3 rounded accent-amber-400 cursor-pointer"
-                                />
-                                <span>بدون</span>
-                              </label>
-                            </div>
-                            {row.noDueDate ? (
-                              <div className="w-full bg-white/5 border border-white/15 rounded-lg px-2.5 py-1.5 text-white/60 text-xs font-bold">
-                                بدون تاريخ محدد
-                              </div>
-                            ) : (
-                              <CleanRtlDateInput
-                                value={row.dueDate}
-                                onChange={(val) =>
-                                  setSplitRows((prev) =>
-                                    prev.map((r, i) => (i === idx ? { ...r, dueDate: val } : r))
-                                  )
-                                }
-                                required={!row.noDueDate}
-                              />
-                            )}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-end gap-2.5 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => setPaymentToSplit(null)}
-                    disabled={isSplittingPayment}
-                    className="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/20 border border-white/20 text-white cursor-pointer"
-                  >
-                    إلغاء
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSplittingPayment}
-                    className="px-5 py-2.5 rounded-xl text-xs font-extrabold bg-gradient-to-r from-amber-500 to-teal-500 hover:from-amber-400 hover:to-teal-400 text-white border border-amber-300/50 shadow-lg transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {isSplittingPayment ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>جاري حفظ التقسيط...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Check className="w-4 h-4" />
-                        <span>
-                          {splitMode === 'carve_one'
-                            ? 'تأكيد اقتطاع القسط وتحديث الرصيد'
-                            : 'اعتماد جدول الأقساط'}
-                        </span>
-                      </>
-                    )}
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        );
-      })()}
-
       {/* Modal: Create Consolidated Multi-Item Purchase Order (إنشاء أمر شراء جديد) */}
       {isCreatePOModalOpen && (() => {
         const supplierLinkedCodes = new Set(
@@ -7549,7 +6997,9 @@ export default function SuppliersClient({
           );
 
         const grandTotalUnits = orderItems.reduce((sum, r) => sum + (r.units || 0), 0);
-        const calculatedTotalCost = computeOrderGrandTotal(orderItems);
+        const itemsSubtotal = computeOrderGrandTotal(orderItems);
+        const vatAmount = includeVat ? Number((itemsSubtotal * 0.15).toFixed(2)) : 0;
+        const calculatedTotalCost = Number((itemsSubtotal + vatAmount).toFixed(2));
 
         const parsedDeposit = parseFloat(
           String(createPODepositAmountStr)
@@ -7564,7 +7014,9 @@ export default function SuppliersClient({
 
         const updateRowsAndSync = (nextRows: OrderItemDraft[]) => {
           setOrderItems(nextRows);
-          syncPaymentDraftsToGrandTotal(computeOrderGrandTotal(nextRows));
+          const nextSub = computeOrderGrandTotal(nextRows);
+          const nextVat = includeVat ? Number((nextSub * 0.15).toFixed(2)) : 0;
+          syncPaymentDraftsToGrandTotal(Number((nextSub + nextVat).toFixed(2)));
         };
 
         const handleAddOrderRow = () => {
@@ -7613,7 +7065,10 @@ export default function SuppliersClient({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setIsCreatePOModalOpen(false)}
+                  onClick={() => {
+                    setIsCreatePOModalOpen(false);
+                    setIncludeVat(false);
+                  }}
                   disabled={isSubmittingQuickOrder}
                   className="text-white/60 hover:text-white bg-white/10 p-1.5 rounded-full cursor-pointer"
                 >
@@ -7882,13 +7337,68 @@ export default function SuppliersClient({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-white/65 font-bold">التكلفة الإجمالية للطلب</div>
+                      <div className="text-[10px] text-white/65 font-bold">مجموع الأصناف</div>
                       <div className="text-sm font-mono font-extrabold text-emerald-300 mt-0.5" dir="ltr">
-                        {toEnglishDigits(calculatedTotalCost.toLocaleString('en-US'))} ر.س
+                        {toEnglishDigits(itemsSubtotal.toLocaleString('en-US'))} ر.س
                       </div>
                     </div>
                   </div>
                 </div>
+
+                {/* Interactive VAT 15% Checkbox Bar */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextInclude = !includeVat;
+                    setIncludeVat(nextInclude);
+                    const nextVat = nextInclude ? Number((itemsSubtotal * 0.15).toFixed(2)) : 0;
+                    const nextFinalTotal = Number((itemsSubtotal + nextVat).toFixed(2));
+                    syncPaymentDraftsToGrandTotal(nextFinalTotal);
+                  }}
+                  className={`w-full rounded-2xl border px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-right transition-all cursor-pointer ${
+                    includeVat
+                      ? 'bg-teal-500/20 border-teal-300/60 shadow-md shadow-teal-950/40'
+                      : 'bg-white/[0.04] hover:bg-white/[0.07] border-white/20'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <span
+                      className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 transition-all ${
+                        includeVat
+                          ? 'bg-emerald-500 border-emerald-300 text-white'
+                          : 'bg-black/40 border-white/35 text-transparent'
+                      }`}
+                    >
+                      <Check className="w-3.5 h-3.5 stroke-[3]" />
+                    </span>
+                    <span className="font-extrabold text-xs sm:text-sm text-white">
+                      إضافة ضريبة القيمة المضافة VAT 15%
+                    </span>
+                  </div>
+
+                  {includeVat ? (
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono" dir="ltr">
+                      <span className="text-white/75">
+                        قبل الضريبة: {toEnglishDigits(itemsSubtotal.toLocaleString('en-US'))} ر.س
+                      </span>
+                      <span className="text-amber-300 font-bold">
+                        ضريبة 15%: +{toEnglishDigits(vatAmount.toLocaleString('en-US'))} ر.س
+                      </span>
+                      <span className="px-2.5 py-1 rounded-xl bg-emerald-500/25 border border-emerald-300/50 text-emerald-200 font-extrabold">
+                        الإجمالي النهائي: {toEnglishDigits(calculatedTotalCost.toLocaleString('en-US'))} ر.س
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono" dir="ltr">
+                      <span className="text-white/85 font-bold">
+                        المجموع: {toEnglishDigits(itemsSubtotal.toLocaleString('en-US'))} ر.س
+                      </span>
+                      <span className="font-sans text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-white/10 border border-white/20 text-white/70">
+                        غير شامل الضريبة
+                      </span>
+                    </div>
+                  )}
+                </button>
 
                 {/* 2. Per-PO Agreement Summary Input (ملخص الاتفاق الخاص بهذا الأمر) */}
                 <div className="space-y-1.5">
@@ -8394,7 +7904,10 @@ export default function SuppliersClient({
                 <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/15">
                   <button
                     type="button"
-                    onClick={() => setIsCreatePOModalOpen(false)}
+                    onClick={() => {
+                      setIsCreatePOModalOpen(false);
+                      setIncludeVat(false);
+                    }}
                     disabled={isSubmittingQuickOrder}
                     className="px-4 py-2.5 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/20 border border-white/20 text-white cursor-pointer"
                   >

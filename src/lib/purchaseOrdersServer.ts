@@ -120,6 +120,9 @@ interface RawPurchaseOrderRow {
     cartons?: number;
     unit_price?: number;
     subtotal?: number;
+    vat_enabled?: boolean;
+    vat_amount?: number;
+    subtotal_before_vat?: number;
   }> | null;
   suppliers?: { id?: string; name_ar?: string; name_en?: string } | Array<{ id?: string; name_ar?: string; name_en?: string }> | null;
   inventory_items?: { item_code?: string; item_name_ar?: string; category_ar?: string } | Array<{ item_code?: string; item_name_ar?: string; category_ar?: string }> | null;
@@ -191,6 +194,7 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
 
   const creatorNameMap = await resolveCreatorNamesByIds(creatorIds);
   const groupedMap = new Map<string, SupabasePurchaseOrder>();
+  const jsonBuiltPOs = new Set<string>();
 
   for (const row of rows) {
     const sup = Array.isArray(row.suppliers) ? row.suppliers[0] : row.suppliers;
@@ -231,12 +235,35 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
       jsonItemMeta?.subtotal != null ? Number(jsonItemMeta.subtotal) : cost;
 
     if (!existing) {
+      const jsonItemsList = Array.isArray(row.items) ? row.items : [];
+      const hasJsonItems = jsonItemsList.length > 0;
+      const builtItems = hasJsonItems
+        ? jsonItemsList.map((it) => ({
+            itemId: String(it.item_code || '').trim().toUpperCase(),
+            itemName: String(it.item_name || it.item_code || 'صنف توريد'),
+            quantity: Number(it.quantity) || 0,
+            cartons: it.cartons != null ? Number(it.cartons) : undefined,
+            unitPrice: it.unit_price != null ? Number(it.unit_price) : undefined,
+            subtotal: it.subtotal != null ? Number(it.subtotal) : undefined,
+            ...(it.vat_enabled ? { vat_enabled: true } : {}),
+            ...(it.vat_amount != null ? { vat_amount: Number(it.vat_amount) } : {}),
+            ...(it.subtotal_before_vat != null
+              ? { subtotal_before_vat: Number(it.subtotal_before_vat) }
+              : {}),
+          }))
+        : [];
+      const needsJsonRebuild = !code && builtItems.length > 0;
+      if (needsJsonRebuild) jsonBuiltPOs.add(poNum);
       groupedMap.set(poNum, {
         id: poNum,
         po_number: poNum,
-        itemId: code,
-        itemName,
-        items: code
+        itemId: code || builtItems[0]?.itemId || '',
+        itemName: needsJsonRebuild
+          ? builtItems.length === 1
+            ? builtItems[0].itemName
+            : `${builtItems[0].itemName} + ${builtItems[1].itemName} (${builtItems.length} أصناف)`
+          : itemName,
+        items: needsJsonRebuild ? builtItems : code
           ? [
               {
                 itemId: code,
@@ -245,6 +272,11 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
                 cartons: jsonItemMeta?.cartons != null ? Number(jsonItemMeta.cartons) : undefined,
                 unitPrice: derivedUnitPrice,
                 subtotal: derivedSubtotal,
+                ...(jsonItemMeta?.vat_enabled ? { vat_enabled: true } : {}),
+                ...(jsonItemMeta?.vat_amount != null ? { vat_amount: Number(jsonItemMeta.vat_amount) } : {}),
+                ...(jsonItemMeta?.subtotal_before_vat != null
+                  ? { subtotal_before_vat: Number(jsonItemMeta.subtotal_before_vat) }
+                  : {}),
               },
             ]
           : [],
@@ -281,7 +313,7 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
     } else {
       existing.quantity += qty;
       existing.totalCost = Number((existing.totalCost + cost).toFixed(2));
-      if (code) {
+      if (code && !jsonBuiltPOs.has(poNum)) {
         const currentItems = existing.items || [];
         const matchIdx = currentItems.findIndex(it => it.itemId === code);
         if (matchIdx >= 0) {

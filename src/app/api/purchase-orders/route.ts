@@ -71,17 +71,27 @@ export async function POST(req: Request) {
 
     // Consolidated Multi-Item PO Creation (one unified po_number & one shared delivery_token)
     if (Array.isArray(items) && items.length > 0) {
+      const extractCleanCode = (raw: unknown): string => {
+        const text = String(raw || '').trim();
+        const paren = text.match(/\(([^()]+)\)\s*$/);
+        return (paren ? paren[1] : text).trim().toUpperCase();
+      };
+
       const normalizedItems = items
         .map(
           (it: {
             item_code?: string;
+            inventory_item_code?: string;
             item_name?: string;
             quantity?: number;
             cartons?: number;
             unit_price?: number;
             subtotal?: number;
+            vat_enabled?: boolean;
+            vat_amount?: number;
+            subtotal_before_vat?: number;
           }) => {
-            const code = String(it?.item_code || '').trim().toUpperCase();
+            const code = extractCleanCode(it?.inventory_item_code || it?.item_code);
             const qty = Math.max(0, Math.round(Number(it?.quantity) || 0));
             const unitPrice = Math.max(0, Number(it?.unit_price) || 0);
             const subtotal =
@@ -90,15 +100,20 @@ export async function POST(req: Request) {
                 : Number((qty * unitPrice).toFixed(2));
             return {
               item_code: code,
-              item_name: String(it?.item_name || code || 'صنف توريد').trim(),
+              item_name: String(it?.item_name || it?.item_code || code || 'صنف توريد').trim(),
               quantity: qty,
               cartons: it?.cartons != null ? Number(it.cartons) : undefined,
               unit_price: unitPrice,
               subtotal,
+              ...(it?.vat_enabled ? { vat_enabled: true } : {}),
+              ...(it?.vat_amount != null ? { vat_amount: Number(it.vat_amount) } : {}),
+              ...(it?.subtotal_before_vat != null
+                ? { subtotal_before_vat: Number(it.subtotal_before_vat) }
+                : {}),
             };
           }
         )
-        .filter((it) => Boolean(it.item_code) && it.quantity > 0);
+        .filter((it) => it.quantity > 0 && (Boolean(it.item_code) || Boolean(it.item_name)));
 
       if (normalizedItems.length === 0) {
         return NextResponse.json(
@@ -108,6 +123,20 @@ export async function POST(req: Request) {
       }
 
       const supabaseAdmin = getSupabaseAdmin();
+
+      // Resolve which item codes really exist in inventory_items; others are saved with null code
+      const { data: invRows } = await supabaseAdmin
+        .from('inventory_items')
+        .select('item_code')
+        .in(
+          'item_code',
+          Array.from(new Set(normalizedItems.map((it) => it.item_code).filter(Boolean)))
+        );
+      const validCodes = new Set(
+        (invRows || []).map((r: { item_code: string }) => String(r.item_code).trim().toUpperCase())
+      );
+      const resolveDbCode = (code: string): string | null =>
+        code && validCodes.has(code) ? code : null;
 
       const generateFreshPoNumber = () =>
         `PO-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
@@ -138,7 +167,7 @@ export async function POST(req: Request) {
       const insertRows = normalizedItems.map((it) => ({
         po_number: unifiedPoNumber,
         supplier_id: supplier_id || null,
-        inventory_item_code: it.item_code,
+        inventory_item_code: resolveDbCode(it.item_code),
         quantity: it.quantity,
         total_cost: it.subtotal,
         status: poStatus,
@@ -162,8 +191,22 @@ export async function POST(req: Request) {
       const optionalPatch: Record<string, unknown> = {
         delivery_token: sharedToken,
       };
-      if (cleanNotes) optionalPatch.notes = cleanNotes;
+      const customItemNames = normalizedItems
+        .filter((it) => !resolveDbCode(it.item_code))
+        .map((it) => it.item_name);
+      const notesWithCustom =
+        customItemNames.length > 0
+          ? [cleanNotes, `أصناف خارج المخزون: ${customItemNames.join('، ')}`]
+              .filter(Boolean)
+              .join(' | ')
+          : cleanNotes;
+      if (notesWithCustom) optionalPatch.notes = notesWithCustom;
       if (cleanPaymentType) optionalPatch.payment_type = cleanPaymentType;
+      const cleanInvoiceUrl =
+        typeof body?.invoice_url === 'string' && body.invoice_url.trim()
+          ? body.invoice_url.trim()
+          : null;
+      if (cleanInvoiceUrl) optionalPatch.invoice_url = cleanInvoiceUrl;
 
       await supabaseAdmin
         .from('purchase_orders')
@@ -214,6 +257,9 @@ export async function POST(req: Request) {
           cartons: it.cartons,
           unitPrice: it.unit_price,
           subtotal: it.subtotal,
+          ...(it.vat_enabled ? { vat_enabled: true } : {}),
+          ...(it.vat_amount != null ? { vat_amount: it.vat_amount } : {}),
+          ...(it.subtotal_before_vat != null ? { subtotal_before_vat: it.subtotal_before_vat } : {}),
         })),
         supplierName: resolvedSupplierName,
         supplier_id: supplier_id || '',
@@ -224,8 +270,9 @@ export async function POST(req: Request) {
         createdAt: new Date().toLocaleDateString('en-US'),
         createdBy: fallbackName,
         createdById: userId,
-        notes: cleanNotes,
+        notes: notesWithCustom,
         payment_type: cleanPaymentType,
+        ...(cleanInvoiceUrl ? { invoiceUrl: cleanInvoiceUrl, invoice_url: cleanInvoiceUrl } : {}),
         delivery_token: sharedToken,
         deliveryToken: sharedToken,
       };
