@@ -220,9 +220,11 @@ function DriverDeliveryContent() {
         {/* Zahi Branding Header */}
         <div className="rounded-3xl bg-white/[0.07] backdrop-blur-xl border border-white/20 p-5 shadow-2xl flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center font-black text-xl text-emerald-200 shrink-0">
-              Z
-            </div>
+            <img
+              src="/zahi-logo.png"
+              alt="Zahi Control System"
+              className="w-12 h-12 rounded-2xl object-contain bg-white/5 border border-emerald-400/40 p-1 shrink-0"
+            />
             <div>
               <h1 className="text-base font-extrabold text-white leading-tight">
                 زاهي | Zahi Control System

@@ -81,7 +81,7 @@ function LoginForm() {
 
         {/* Large Floating Zahi Logo (No background box or border) */}
         <Image
-          src="/zahi-logo_2.png"
+          src="/zahi-logo.png"
           alt="Zahi Logo"
           width={340}
           height={227}

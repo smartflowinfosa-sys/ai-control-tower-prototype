@@ -1121,11 +1121,14 @@ export default function SuppliersClient({
     const uPerCarton =
       matchedItem?.units_per_carton != null && Number(matchedItem.units_per_carton) > 0
         ? Number(matchedItem.units_per_carton)
+        : (matchedItem as unknown as { carton_size?: number })?.carton_size
+        ? Number((matchedItem as unknown as { carton_size?: number }).carton_size)
         : CARTON_SIZES[resolvedItemCode.toUpperCase()] || 1;
     const defaultCartons = Math.max(1, Math.round(2500 / uPerCarton));
     const defaultUnits = defaultCartons * uPerCarton;
     const unitCost = unitPrice ?? matchedItem?.cost_per_unit ?? 0.45;
-    const initialTotal = Number((defaultUnits * unitCost).toFixed(2));
+    const initialCartonPrice = Number((unitCost * uPerCarton).toFixed(2));
+    const initialTotal = Number((defaultCartons * initialCartonPrice).toFixed(2));
     const initialDeposit = Number((initialTotal * 0.3).toFixed(2));
     const initialBalance = Math.max(0, Number((initialTotal - initialDeposit).toFixed(2)));
 
@@ -1138,7 +1141,7 @@ export default function SuppliersClient({
         unitMode: uPerCarton > 1 ? 'cartons' : 'units',
         cartons: defaultCartons,
         units: defaultUnits,
-        unitPriceStr: String(unitCost),
+        unitPriceStr: String(initialCartonPrice),
       },
     ]);
     setCreatePONotes('');
@@ -1160,9 +1163,12 @@ export default function SuppliersClient({
 
   const getUnitsPerCartonForCode = (code: string): number => {
     const upper = String(code || '').trim().toUpperCase();
-    const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === upper);
-    if (inv?.units_per_carton != null && Number(inv.units_per_carton) > 0) {
-      return Number(inv.units_per_carton);
+    const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === upper) as
+      | (SupabaseInventoryItem & { carton_size?: number | null })
+      | undefined;
+    const capacity = Number(inv?.units_per_carton || inv?.carton_size || 0);
+    if (capacity > 0) {
+      return capacity;
     }
     return CARTON_SIZES[upper] || 1;
   };
@@ -1180,6 +1186,12 @@ export default function SuppliersClient({
       return Number(inv.cost_per_unit);
     }
     return 0.45;
+  };
+
+  const getSuggestedCartonPriceForSupplierItem = (supId: string, itemCode: string): number => {
+    const savedUnitPrice = getSuggestedPriceForSupplierItem(supId, itemCode);
+    const unitsPerCarton = getUnitsPerCartonForCode(itemCode);
+    return Number((savedUnitPrice * unitsPerCarton).toFixed(2));
   };
 
   const syncPaymentDraftsToGrandTotal = (nextTotal: number) => {
@@ -1253,24 +1265,42 @@ export default function SuppliersClient({
     for (let idx = 0; idx < orderItems.length; idx++) {
       const row = orderItems[idx];
       const code = String(row.itemCode || '').trim().toUpperCase();
-      const qty = Math.max(0, Math.round(Number(row.units) || 0));
-      const unitPrice = parseFloat(
+      const unitsPerCarton = getUnitsPerCartonForCode(code);
+      const cartonPrice = parseFloat(
         String(row.unitPriceStr)
           .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
           .trim()
       );
-      if (!code || qty <= 0 || isNaN(unitPrice) || unitPrice <= 0) {
-        showError(`يرجى التحقق من الصنف والكمية والسعر في البند رقم (${idx + 1}).`);
+      const isCartonMode = row.unitMode === 'cartons';
+      const enteredQty = isCartonMode
+        ? Math.max(0, Math.round(Number(row.cartons) || 0))
+        : Math.max(0, Math.round(Number(row.units) || 0));
+      const totalUnits = isCartonMode ? enteredQty * unitsPerCarton : enteredQty;
+
+      if (!code || totalUnits <= 0 || isNaN(cartonPrice) || cartonPrice <= 0) {
+        showError(`يرجى التحقق من الصنف والكمية وسعر الكرتون في البند رقم (${idx + 1}).`);
         return;
       }
       const inv = availableItems.find((i) => (i.item_code || '').toUpperCase() === code);
-      const uPerCarton = getUnitsPerCartonForCode(code);
-      const cartons = Math.max(1, Math.round(qty / uPerCarton));
-      const subtotal = Number((qty * unitPrice).toFixed(2));
+      const cartons = isCartonMode
+        ? enteredQty
+        : Math.max(1, Math.round(totalUnits / unitsPerCarton));
+      const subtotal = isCartonMode
+        ? Number((enteredQty * cartonPrice).toFixed(2))
+        : Number(
+            (
+              (unitsPerCarton > 0 ? totalUnits / unitsPerCarton : totalUnits) * cartonPrice
+            ).toFixed(2)
+          );
+      const unitPrice =
+        unitsPerCarton > 0
+          ? Number((cartonPrice / unitsPerCarton).toFixed(4))
+          : Number(cartonPrice.toFixed(4));
+
       preparedItems.push({
         item_code: code,
         item_name: inv?.item_name_ar || code,
-        quantity: qty,
+        quantity: totalUnits,
         cartons,
         unit_price: unitPrice,
         subtotal,
@@ -6030,18 +6060,29 @@ export default function SuppliersClient({
           (it) => !supplierLinkedCodes.has(String(it.item_code || '').trim().toUpperCase())
         );
 
+        const computeRowSubtotal = (r: OrderItemDraft): number => {
+          const unitsPerCarton = getUnitsPerCartonForCode(r.itemCode);
+          const cp = parseFloat(
+            String(r.unitPriceStr)
+              .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+              .trim()
+          );
+          const validCartonPrice = !isNaN(cp) && cp >= 0 ? cp : 0;
+          if (r.unitMode === 'cartons') {
+            return Number(((r.cartons || 0) * validCartonPrice).toFixed(2));
+          }
+          const qtyUnits = r.units || 0;
+          return Number(
+            (
+              (unitsPerCarton > 0 ? qtyUnits / unitsPerCarton : qtyUnits) * validCartonPrice
+            ).toFixed(2)
+          );
+        };
+
         const computeOrderGrandTotal = (rows: OrderItemDraft[]) =>
           Number(
             rows
-              .reduce((sum, r) => {
-                const p = parseFloat(
-                  String(r.unitPriceStr)
-                    .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-                    .trim()
-                );
-                const validP = !isNaN(p) && p >= 0 ? p : 0;
-                return sum + (r.units || 0) * validP;
-              }, 0)
+              .reduce((sum, r) => sum + computeRowSubtotal(r), 0)
               .toFixed(2)
           );
 
@@ -6073,7 +6114,10 @@ export default function SuppliersClient({
           const nextCode = nextCandidate?.item_code || 'P1';
           const uPerCarton = getUnitsPerCartonForCode(nextCode);
           const defaultCartons = Math.max(1, Math.round(1000 / uPerCarton));
-          const suggestedPrice = getSuggestedPriceForSupplierItem(createPOSupplierId, nextCode);
+          const suggestedCartonPrice = getSuggestedCartonPriceForSupplierItem(
+            createPOSupplierId,
+            nextCode
+          );
           const nextRows: OrderItemDraft[] = [
             ...orderItems,
             {
@@ -6082,7 +6126,7 @@ export default function SuppliersClient({
               unitMode: uPerCarton > 1 ? 'cartons' : 'units',
               cartons: defaultCartons,
               units: defaultCartons * uPerCarton,
-              unitPriceStr: String(suggestedPrice),
+              unitPriceStr: String(suggestedCartonPrice),
             },
           ];
           updateRowsAndSync(nextRows);
@@ -6128,10 +6172,10 @@ export default function SuppliersClient({
                       const sup = suppliers.find((s) => s.id === nextSupId);
                       setCreatePOSupplierId(nextSupId);
                       setCreatePOSupplierName(sup?.name_ar || sup?.name || 'المورد المعتمد');
-                      // Auto-update prices for rows that have a saved supplier_items price
+                      // Auto-update carton prices for rows that have a saved supplier_items price
                       const updated = orderItems.map((r) => ({
                         ...r,
-                        unitPriceStr: String(getSuggestedPriceForSupplierItem(nextSupId, r.itemCode)),
+                        unitPriceStr: String(getSuggestedCartonPriceForSupplierItem(nextSupId, r.itemCode)),
                       }));
                       updateRowsAndSync(updated);
                     }}
@@ -6165,13 +6209,7 @@ export default function SuppliersClient({
                   <div className="space-y-3">
                     {orderItems.map((row, idx) => {
                       const uPerCarton = getUnitsPerCartonForCode(row.itemCode);
-                      const parsedP = parseFloat(
-                        String(row.unitPriceStr)
-                          .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-                          .trim()
-                      );
-                      const validP = !isNaN(parsedP) && parsedP >= 0 ? parsedP : 0;
-                      const rowSubtotal = Number(((row.units || 0) * validP).toFixed(2));
+                      const rowSubtotal = computeRowSubtotal(row);
 
                       return (
                         <div
@@ -6213,7 +6251,7 @@ export default function SuppliersClient({
                                 onChange={(e) => {
                                   const nextCode = e.target.value;
                                   const nextUPerCarton = getUnitsPerCartonForCode(nextCode);
-                                  const nextPrice = getSuggestedPriceForSupplierItem(
+                                  const nextCartonPrice = getSuggestedCartonPriceForSupplierItem(
                                     createPOSupplierId,
                                     nextCode
                                   );
@@ -6229,7 +6267,7 @@ export default function SuppliersClient({
                                           itemCode: nextCode,
                                           cartons: nextCartons,
                                           units: nextUnits,
-                                          unitPriceStr: String(nextPrice),
+                                          unitPriceStr: String(nextCartonPrice),
                                         }
                                       : r
                                   );
@@ -6340,10 +6378,10 @@ export default function SuppliersClient({
                               </div>
                             </div>
 
-                            {/* Editable Unit Price */}
+                            {/* Editable Carton Price */}
                             <div className="md:col-span-3 space-y-1">
                               <label className="text-[11px] font-bold text-white/75 block">
-                                سعر الحبة (ر.س):
+                                سعر الكرتون (ر.س):
                               </label>
                               <input
                                 type="text"
@@ -6404,26 +6442,23 @@ export default function SuppliersClient({
                   />
                 </div>
 
-                {/* 3. Payment Method Selector (3 Options with Explicit Dates) */}
+                {/* 3. Payment Method Selector (3 Options) */}
                 <div className="space-y-3 bg-white/[0.03] border border-white/15 rounded-2xl p-4">
                   <label className="font-extrabold text-white block text-xs sm:text-sm">
-                    طريقة الدفع وجدولة الاستحقاق (بتواريخ صريحة YYYY-MM-DD):
+                    طريقة الدفع وجدولة الاستحقاق:
                   </label>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <button
                       type="button"
                       onClick={() => setCreatePOPaymentType('full_payment')}
-                      className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
+                      className={`p-3 rounded-xl border text-center flex items-center justify-center transition-all cursor-pointer ${
                         createPOPaymentType === 'full_payment'
                           ? 'bg-teal-500/25 border-teal-300/60 text-white shadow-md'
                           : 'bg-white/5 border-white/15 text-white/70 hover:text-white hover:bg-white/10'
                       }`}
                     >
                       <div className="font-extrabold text-xs">1. دفع كامل</div>
-                      <div className="text-[11px] text-white/60 mt-0.5">
-                        كاش أو تحويل مباشر لكامل القيمة
-                      </div>
                     </button>
 
                     <button
@@ -6441,16 +6476,13 @@ export default function SuppliersClient({
                           },
                         ]);
                       }}
-                      className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
+                      className={`p-3 rounded-xl border text-center flex items-center justify-center transition-all cursor-pointer ${
                         createPOPaymentType === 'deposit_and_balance'
                           ? 'bg-teal-500/25 border-teal-300/60 text-white shadow-md'
                           : 'bg-white/5 border-white/15 text-white/70 hover:text-white hover:bg-white/10'
                       }`}
                     >
                       <div className="font-extrabold text-xs">2. عربون + متبقي مجدول</div>
-                      <div className="text-[11px] text-white/60 mt-0.5">
-                        دفعة مقدمة وتقسيم الباقي بتواريخ محددة
-                      </div>
                     </button>
 
                     <button
@@ -6465,16 +6497,13 @@ export default function SuppliersClient({
                           },
                         ]);
                       }}
-                      className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
+                      className={`p-3 rounded-xl border text-center flex items-center justify-center transition-all cursor-pointer ${
                         createPOPaymentType === 'full_credit'
                           ? 'bg-teal-500/25 border-teal-300/60 text-white shadow-md'
                           : 'bg-white/5 border-white/15 text-white/70 hover:text-white hover:bg-white/10'
                       }`}
                     >
                       <div className="font-extrabold text-xs">3. آجل بالكامل</div>
-                      <div className="text-[11px] text-white/60 mt-0.5">
-                        جدولة كامل المبلغ لدفعة أو عدة دفعات
-                      </div>
                     </button>
                   </div>
 

@@ -27,8 +27,26 @@ export const metadata: Metadata = {
   description: "نظام إدارة العمليات وسلاسل الإمداد الذكية لمطاعم زاهي",
   manifest: "/manifest.json",
   icons: {
-    icon: "/icon.png",
-    apple: "/apple-icon.png",
+    icon: "/zahi-logo.png?v=2",
+    apple: "/zahi-logo.png?v=2",
+  },
+  openGraph: {
+    title: "Zahi Control System | برج مراقبة زاهي",
+    description: "نظام إدارة العمليات وسلاسل الإمداد الذكية لمطاعم زاهي",
+    images: [
+      {
+        url: "/zahi-logo.png?v=2",
+        width: 1200,
+        height: 630,
+        alt: "Zahi Control System",
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: "Zahi Control System | برج مراقبة زاهي",
+    description: "نظام إدارة العمليات وسلاسل الإمداد الذكية لمطاعم زاهي",
+    images: ["/zahi-logo.png?v=2"],
   },
   appleWebApp: {
     capable: true,
