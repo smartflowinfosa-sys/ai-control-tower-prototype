@@ -325,7 +325,7 @@ export async function PATCH(req: Request) {
       );
     }
 
-    // Best-effort update of optional columns (received_quantity, damaged_quantity, received_at, notes, payment_type)
+    // Best-effort update of optional columns (received_quantity, damaged_quantity, received_at, notes, payment_type, invoice_url)
     const optionalCols: Record<string, unknown> = {};
     if (body.received_quantity !== undefined && Number.isFinite(Number(body.received_quantity))) {
       optionalCols.received_quantity = Math.max(0, Math.round(Number(body.received_quantity)));
@@ -342,16 +342,21 @@ export async function PATCH(req: Request) {
     if (body.payment_type !== undefined) {
       optionalCols.payment_type = typeof body.payment_type === 'string' ? body.payment_type.trim() || null : null;
     }
+    if (body.invoice_url !== undefined) {
+      optionalCols.invoice_url =
+        typeof body.invoice_url === 'string' && body.invoice_url.trim()
+          ? body.invoice_url.trim()
+          : null;
+    }
 
     if (Object.keys(optionalCols).length > 0) {
       const optRes = await supabaseAdmin
         .from('purchase_orders')
         .update(optionalCols)
         .eq('po_number', poNumber)
-        .select('*')
-        .maybeSingle();
-      if (!optRes.error && optRes.data) {
-        data = optRes.data;
+        .select('*');
+      if (!optRes.error && Array.isArray(optRes.data) && optRes.data.length > 0) {
+        data = optRes.data[0];
       }
     }
 

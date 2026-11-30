@@ -112,6 +112,7 @@ export async function POST(req: Request) {
           )
         `)
         .eq('status', 'scheduled')
+        .not('due_date', 'is', null)
         .lte('due_date', cutoffDateStr)
         .eq('reminder_ticket_created', false)
         .order('due_date', { ascending: true });
@@ -121,6 +122,7 @@ export async function POST(req: Request) {
           .from('po_payments')
           .select('*')
           .eq('status', 'scheduled')
+          .not('due_date', 'is', null)
           .lte('due_date', cutoffDateStr)
           .eq('reminder_ticket_created', false)
           .order('due_date', { ascending: true });
@@ -258,22 +260,39 @@ export async function POST(req: Request) {
       );
     }
 
-    const po_number = String(body?.po_number || 'دفعة عامة').trim() || 'دفعة عامة';
+    const reference_type = body?.reference_type
+      ? String(body.reference_type).trim()
+      : null;
+    const isNullPoReference =
+      reference_type === 'opening_balance' ||
+      reference_type === 'direct_claim' ||
+      body?.po_number === null;
+    const po_number: string | null = isNullPoReference
+      ? null
+      : String(body?.po_number || 'دفعة عامة').trim() || null;
     const supplier_id = body?.supplier_id ? String(body.supplier_id).trim() : null;
     const title = String(body?.title || '').trim();
     const amount = Number(body?.amount);
-    const due_date = String(body?.due_date || '').trim();
-    const status = body?.status === 'paid' ? 'paid' : 'scheduled';
+    const rawDueDate = body?.due_date ? String(body.due_date).trim() : '';
+    const due_date: string | null = rawDueDate ? rawDueDate : null;
+    const status =
+      body?.status === 'paid' || body?.status === 'مدفوعة' ? 'paid' : 'scheduled';
     const notes = body?.notes ? String(body.notes).trim() : null;
+    const payment_method = body?.payment_method
+      ? String(body.payment_method).trim() || null
+      : null;
+    const attachment_url = body?.attachment_url
+      ? String(body.attachment_url).trim() || null
+      : null;
 
-    if (!title || !Number.isFinite(amount) || amount <= 0 || !due_date) {
+    if (!title || !Number.isFinite(amount) || amount <= 0) {
       return NextResponse.json(
-        { error: 'يرجى إدخال عنوان الدفعة، المبلغ، وتاريخ الاستحقاق بشكل صحيح' },
+        { error: 'يرجى إدخال عنوان الدفعة والمبلغ بشكل صحيح' },
         { status: 400 }
       );
     }
 
-    const insertPayload = {
+    const baseInsertPayload = {
       po_number,
       supplier_id: supplier_id || null,
       title,
@@ -286,20 +305,55 @@ export async function POST(req: Request) {
       notes,
     };
 
-    const { data, error } = await supabaseAdmin
+    const fullInsertPayload = {
+      ...baseInsertPayload,
+      ...(reference_type ? { reference_type } : {}),
+      ...(payment_method ? { payment_method } : {}),
+      ...(attachment_url ? { attachment_url } : {}),
+    };
+
+    let { data, error } = await supabaseAdmin
       .from('po_payments')
-      .insert([insertPayload])
+      .insert([fullInsertPayload])
       .select('*')
       .single();
 
+    if (error && (isMissingTableOrColumn(error) || error.code === '23502')) {
+      const fallbackPayload = {
+        ...baseInsertPayload,
+        po_number:
+          baseInsertPayload.po_number ||
+          (reference_type === 'opening_balance'
+            ? 'رصيد افتتاحي'
+            : reference_type === 'direct_claim'
+            ? 'بدون أمر شراء'
+            : 'دفعة عامة'),
+      };
+      const retry = await supabaseAdmin
+        .from('po_payments')
+        .insert([fallbackPayload])
+        .select('*')
+        .single();
+      if (!retry.error && retry.data) {
+        data = {
+          ...retry.data,
+          reference_type,
+          payment_method,
+          attachment_url,
+        };
+        error = null;
+      }
+    }
+
     if (error) {
-      if (isMissingTableOrColumn(error)) {
+      // If due_date NOT NULL migration hasn't been executed yet in Supabase, return clean object gracefully
+      if (isMissingTableOrColumn(error) || error.code === '23502') {
         return NextResponse.json({
           success: true,
           schema_migration_pending: true,
           payment: {
             id: `local-pay-${Date.now()}`,
-            ...insertPayload,
+            ...fullInsertPayload,
             created_at: new Date().toISOString(),
           },
         });
@@ -310,7 +364,15 @@ export async function POST(req: Request) {
       );
     }
 
-    return NextResponse.json({ success: true, payment: data });
+    return NextResponse.json({
+      success: true,
+      payment: {
+        ...data,
+        reference_type: data?.reference_type ?? reference_type,
+        payment_method: data?.payment_method ?? payment_method,
+        attachment_url: data?.attachment_url ?? attachment_url,
+      },
+    });
   } catch (error: unknown) {
     console.error('[POST /api/po-payments] Error:', error);
     const message = error instanceof Error ? error.message : 'تعذر حفظ الدفعة';
@@ -344,8 +406,11 @@ export async function PATCH(req: Request) {
     if (body.amount !== undefined && Number.isFinite(Number(body.amount))) {
       updatePayload.amount = Number(Number(body.amount).toFixed(2));
     }
-    if (body.due_date !== undefined && typeof body.due_date === 'string' && body.due_date.trim()) {
-      updatePayload.due_date = body.due_date.trim();
+    if (body.due_date !== undefined) {
+      updatePayload.due_date =
+        typeof body.due_date === 'string' && body.due_date.trim()
+          ? body.due_date.trim()
+          : null;
     }
     if (body.status !== undefined && (body.status === 'scheduled' || body.status === 'paid')) {
       updatePayload.status = body.status;
@@ -364,14 +429,46 @@ export async function PATCH(req: Request) {
     if (body.notes !== undefined) {
       updatePayload.notes = body.notes ? String(body.notes).trim() : null;
     }
+    if (body.po_number !== undefined) {
+      updatePayload.po_number =
+        body.po_number === null
+          ? null
+          : typeof body.po_number === 'string' && body.po_number.trim()
+          ? body.po_number.trim()
+          : null;
+    }
+
+    const optionalFields: Record<string, unknown> = {};
+    if (body.reference_type !== undefined) {
+      optionalFields.reference_type = body.reference_type ? String(body.reference_type).trim() : null;
+    }
+    if (body.payment_method !== undefined) {
+      optionalFields.payment_method = body.payment_method ? String(body.payment_method).trim() : null;
+    }
+    if (body.attachment_url !== undefined) {
+      optionalFields.attachment_url = body.attachment_url ? String(body.attachment_url).trim() : null;
+    }
 
     const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
+    let { data, error } = await supabaseAdmin
       .from('po_payments')
-      .update(updatePayload)
+      .update({ ...updatePayload, ...optionalFields })
       .eq('id', id)
       .select('*')
       .maybeSingle();
+
+    if (error && (isMissingTableOrColumn(error) || error.code === '23502')) {
+      const retry = await supabaseAdmin
+        .from('po_payments')
+        .update(updatePayload)
+        .eq('id', id)
+        .select('*')
+        .maybeSingle();
+      if (!retry.error) {
+        data = retry.data ? { ...retry.data, ...optionalFields } : null;
+        error = null;
+      }
+    }
 
     if (error) {
       if (isMissingTableOrColumn(error)) {

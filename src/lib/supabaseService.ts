@@ -111,6 +111,9 @@ export interface SupabaseSupplier {
   agreement_notes?: string | null;
   agreement_updated_at?: string | null;
   agreement_updated_by?: string | null;
+  // Manual KPI override fields (`public.suppliers`):
+  manual_balance_due?: number | null;
+  manual_remaining_units?: number | null;
   // Normalized & UI compatibility fields:
   name?: string;
   category?: string;
@@ -460,6 +463,18 @@ function normalizeSupplier(row: any, overrides?: Partial<SupabaseSupplier>): Sup
     ...overrides,
     cr_number: overrides?.cr_number !== undefined ? overrides.cr_number : (row?.cr_number || null),
     tax_number: overrides?.tax_number !== undefined ? overrides.tax_number : (row?.tax_number || null),
+    manual_balance_due:
+      overrides?.manual_balance_due !== undefined
+        ? overrides.manual_balance_due
+        : row?.manual_balance_due !== undefined && row?.manual_balance_due !== null
+        ? Number(row.manual_balance_due)
+        : null,
+    manual_remaining_units:
+      overrides?.manual_remaining_units !== undefined
+        ? overrides.manual_remaining_units
+        : row?.manual_remaining_units !== undefined && row?.manual_remaining_units !== null
+        ? Number(row.manual_remaining_units)
+        : null,
     name: row?.name_ar || row?.name_en || overrides?.name || '',
     city: row?.location_ar || row?.location_en || overrides?.city || 'جدة',
     leadTime: row?.delivery_time_hours ? `${row.delivery_time_hours} ساعة` : (overrides?.leadTime || '24 ساعة'),
@@ -586,75 +601,67 @@ export async function updateSupplier(
 }
 
 /**
- * Upload an invoice copy to the 'invoices' public storage bucket in Supabase.
+ * Upload an invoice copy to Supabase Storage (`invoices`, `delivery-proofs`, or `procurement-docs` bucket under `po-invoices/`).
  * Returns the public URL of the uploaded file.
  * Sanitizes all file names and paths to safe ASCII characters to prevent Supabase 400 'Invalid key' errors.
  */
 export async function uploadInvoice(file: File, poNumber: string): Promise<string> {
-  // Sanitize PO number and file extension to pure ASCII characters
+  const processedFile = file.type.startsWith('image/')
+    ? await compressImageInBrowser(file, 1400, 0.78)
+    : file;
   const cleanPo = String(poNumber || 'po').replace(/[^a-zA-Z0-9_-]/g, '');
-  const rawExt = file.name && file.name.includes('.')
-    ? file.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'pdf'
-    : 'pdf';
+  const rawExt =
+    processedFile.name && processedFile.name.includes('.')
+      ? processedFile.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'pdf'
+      : processedFile.type.startsWith('image/')
+      ? 'jpg'
+      : 'pdf';
   const safeRandom = Math.random().toString(36).substring(7);
-  const filePath = `invoice-${cleanPo ? cleanPo + '-' : ''}${Date.now()}-${safeRandom}.${rawExt}`;
+  const filePath = `po-invoices/invoice-${cleanPo ? cleanPo + '-' : ''}${Date.now()}-${safeRandom}.${rawExt}`;
 
-  // Ensure file object itself has a safe ASCII filename
-  const safeFile = file.name && /^[a-zA-Z0-9._-]+$/.test(file.name)
-    ? file
-    : new File([file], `invoice-${Date.now()}-${safeRandom}.${rawExt}`, {
-        type: file.type || 'application/pdf',
-      });
+  const safeFile =
+    processedFile.name && /^[a-zA-Z0-9._-]+$/.test(processedFile.name)
+      ? processedFile
+      : new File([processedFile], `invoice-${Date.now()}-${safeRandom}.${rawExt}`, {
+          type: processedFile.type || 'application/pdf',
+        });
 
-  try {
-    const { data, error } = await supabase.storage
-      .from('invoices')
-      .upload(filePath, safeFile, {
-        contentType: safeFile.type || 'application/pdf',
-        upsert: false,
-      });
+  const candidateBuckets = ['invoices', 'delivery-proofs', 'procurement-docs'];
+  let lastError: string | null = null;
 
-    if (error) {
-      console.error(
-        `[Storage Bucket Notice] Supabase Storage upload error:`,
-        error.message
-      );
+  for (const bucketName of candidateBuckets) {
+    try {
+      const { data, error } = await supabase.storage
+        .from(bucketName)
+        .upload(filePath, safeFile, {
+          contentType: safeFile.type || 'application/pdf',
+          upsert: true,
+        });
 
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent('supabase_storage_bucket_error', {
-            detail: {
-              bucket: 'invoices',
-              message: "Please ensure you click 'New Bucket' in Supabase Storage and name it 'invoices' (public)",
-              error: error.message,
-            },
-          })
-        );
+      if (!error) {
+        const targetPath = data?.path || filePath;
+        const { data: publicUrlData } = supabase.storage
+          .from(bucketName)
+          .getPublicUrl(targetPath);
+        return publicUrlData.publicUrl;
       }
-      throw new Error(`فشل رفع الفاتورة إلى التخزين: ${error.message}`);
+      lastError = error.message;
+    } catch (err: unknown) {
+      lastError = err instanceof Error ? err.message : String(err);
     }
-
-    const targetPath = data?.path || filePath;
-    const { data: publicUrlData } = supabase.storage
-      .from('invoices')
-      .getPublicUrl(targetPath);
-
-    return publicUrlData.publicUrl;
-  } catch (err: any) {
-    console.error(`[Storage Bucket Exception]`, err);
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('supabase_storage_bucket_error', {
-          detail: {
-            bucket: 'invoices',
-            message: "Please ensure you click 'New Bucket' in Supabase Storage and name it 'invoices' (public)",
-            error: err?.message || String(err),
-          },
-        })
-      );
-    }
-    throw err;
   }
+
+  // Fallback to data URL for small files if no storage bucket is reachable
+  if (typeof window !== 'undefined' && safeFile.size <= 450 * 1024) {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('تعذر قراءة ملف الفاتورة'));
+      reader.readAsDataURL(safeFile);
+    });
+  }
+
+  throw new Error(`فشل رفع الفاتورة إلى التخزين: ${lastError || 'خطأ في التخزين'}`);
 }
 
 /**
@@ -1358,10 +1365,11 @@ export interface UpdatePurchaseOrderInput {
   received_at?: string;
   notes?: string | null;
   payment_type?: string | null;
+  invoice_url?: string | null;
 }
 
 /**
- * Update an existing Purchase Order's details (quantity, received_quantity, damaged_quantity, total_cost, supplier_id, status) in Supabase.
+ * Update an existing Purchase Order's details (quantity, received_quantity, damaged_quantity, total_cost, supplier_id, status, invoice_url) in Supabase.
  */
 export async function updatePurchaseOrderDetails(
   input: UpdatePurchaseOrderInput
@@ -1375,7 +1383,17 @@ export async function updatePurchaseOrderDetails(
     ...(input.supplierName !== undefined ? { supplierName: input.supplierName } : {}),
     ...(input.status !== undefined ? { status: input.status as any } : {}),
     ...(input.received_at !== undefined ? { receivedAt: input.received_at, received_at: input.received_at } : {}),
+    ...(input.invoice_url !== undefined ? { invoiceUrl: input.invoice_url || undefined, invoice_url: input.invoice_url || undefined } as any : {}),
   });
+
+  // Also persist invoice_url directly via supabase client for all rows sharing po_number
+  if (input.invoice_url !== undefined) {
+    await supabase
+      .from('purchase_orders')
+      .update({ invoice_url: input.invoice_url || null })
+      .eq('po_number', input.po_number)
+      .then(() => undefined, () => undefined);
+  }
 
   if (typeof window !== 'undefined') {
     const res = await fetch('/api/purchase-orders', {
@@ -1398,6 +1416,7 @@ export async function updatePurchaseOrderDetails(
   if (input.supplier_id !== undefined) updatePayload.supplier_id = input.supplier_id;
   if (input.status !== undefined) updatePayload.status = input.status;
   if (input.received_at !== undefined) updatePayload.received_at = input.received_at;
+  if (input.invoice_url !== undefined) updatePayload.invoice_url = input.invoice_url;
 
   const { error } = await supabase
     .from('purchase_orders')
@@ -1508,21 +1527,50 @@ export async function updateSupplierAgreementTerms(input: {
   };
 }
 
+export async function updateSupplierManualOverrides(
+  supplierId: string,
+  updates: {
+    manual_balance_due?: number | null;
+    manual_remaining_units?: number | null;
+  }
+): Promise<void> {
+  if (typeof window !== 'undefined') {
+    const res = await fetch('/api/suppliers/agreement', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        supplier_id: supplierId,
+        ...updates,
+      }),
+    });
+    if (!res.ok) {
+      const json = await res.json().catch(() => null);
+      throw new Error(json?.error || 'تعذر حفظ القيمة المعدلة للمورد');
+    }
+    return;
+  }
+
+  await supabase.from('suppliers').update(updates).eq('id', supplierId);
+}
+
 /**
  * Purchase Order Scheduled Payments (`public.po_payments`)
  */
 export interface SupabasePOPayment {
   id: string;
-  po_number: string;
+  po_number: string | null;
   supplier_id?: string | null;
   title: string;
   amount: number;
-  due_date: string;
-  status: 'scheduled' | 'paid';
+  due_date: string | null;
+  status: 'scheduled' | 'paid' | 'مدفوعة' | 'مجدولة';
   paid_at?: string | null;
   receipt_url?: string | null;
   reminder_ticket_created: boolean;
   notes?: string | null;
+  reference_type?: 'opening_balance' | 'direct_claim' | 'po' | string | null;
+  payment_method?: string | null;
+  attachment_url?: string | null;
   created_at?: string;
   suppliers?: {
     id?: string;
@@ -1554,15 +1602,18 @@ export async function fetchPOPayments(filters?: {
 }
 
 export async function createPOPayment(input: {
-  po_number?: string;
+  po_number?: string | null;
   supplier_id?: string | null;
   title: string;
   amount: number;
-  due_date: string;
+  due_date?: string | null;
   status?: 'scheduled' | 'paid';
   paid_at?: string | null;
   receipt_url?: string | null;
   notes?: string;
+  reference_type?: 'opening_balance' | 'direct_claim' | 'po' | string | null;
+  payment_method?: string | null;
+  attachment_url?: string | null;
 }): Promise<SupabasePOPayment> {
   const res = await fetch('/api/po-payments', {
     method: 'POST',
@@ -1570,7 +1621,8 @@ export async function createPOPayment(input: {
     body: JSON.stringify({
       action: 'create',
       ...input,
-      po_number: input.po_number || 'دفعة عامة',
+      due_date: input.due_date || null,
+      po_number: input.po_number === undefined ? 'دفعة عامة' : input.po_number,
     }),
   });
   const json = await res.json().catch(() => null);
@@ -1583,14 +1635,18 @@ export async function createPOPayment(input: {
 export async function updatePOPayment(
   id: string,
   updates: Partial<{
+    po_number: string | null;
     title: string;
     amount: number;
-    due_date: string;
+    due_date: string | null;
     status: 'scheduled' | 'paid';
     paid_at: string | null;
     receipt_url: string | null;
     reminder_ticket_created: boolean;
     notes: string | null;
+    reference_type: string | null;
+    payment_method: string | null;
+    attachment_url: string | null;
   }>
 ): Promise<SupabasePOPayment> {
   const res = await fetch('/api/po-payments', {

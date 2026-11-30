@@ -29,22 +29,42 @@ export async function PATCH(req: Request) {
         ? body.agreement_updated_by.trim()
         : String(session.user.name || session.user.email || 'مدير المشتريات');
 
-    const payload = {
-      agreement_payment_terms:
+    const payload: Record<string, unknown> = {};
+
+    if (
+      body?.agreement_payment_terms !== undefined ||
+      body?.agreement_delivery_terms !== undefined ||
+      body?.agreement_notes !== undefined
+    ) {
+      payload.agreement_payment_terms =
         body?.agreement_payment_terms !== undefined
           ? String(body.agreement_payment_terms || '').trim() || null
-          : null,
-      agreement_delivery_terms:
+          : null;
+      payload.agreement_delivery_terms =
         body?.agreement_delivery_terms !== undefined
           ? String(body.agreement_delivery_terms || '').trim() || null
-          : null,
-      agreement_notes:
+          : null;
+      payload.agreement_notes =
         body?.agreement_notes !== undefined
           ? String(body.agreement_notes || '').trim() || null
-          : null,
-      agreement_updated_at: updatedAt,
-      agreement_updated_by: updatedBy,
-    };
+          : null;
+      payload.agreement_updated_at = updatedAt;
+      payload.agreement_updated_by = updatedBy;
+    }
+
+    if (body?.manual_balance_due !== undefined) {
+      payload.manual_balance_due =
+        body.manual_balance_due === null || body.manual_balance_due === ''
+          ? null
+          : Number(body.manual_balance_due);
+    }
+
+    if (body?.manual_remaining_units !== undefined) {
+      payload.manual_remaining_units =
+        body.manual_remaining_units === null || body.manual_remaining_units === ''
+          ? null
+          : Number(body.manual_remaining_units);
+    }
 
     const supabaseAdmin = getSupabaseAdmin();
     const { data, error } = await supabaseAdmin
