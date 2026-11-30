@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { revalidateTag } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
@@ -107,15 +107,32 @@ export async function POST(req: Request) {
         );
       }
 
-      const unifiedPoNumber =
-        String(po_number || '').trim() || `PO-${Math.floor(1000 + Math.random() * 9000)}`;
-      const sharedToken = String(delivery_token || '').trim() || unifiedPoNumber;
+      const supabaseAdmin = getSupabaseAdmin();
+
+      const generateFreshPoNumber = () =>
+        `PO-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
+
+      let unifiedPoNumber = String(po_number || '').trim() || generateFreshPoNumber();
+      // Ensure unifiedPoNumber does not collide with an existing purchase order in DB
+      const { data: existingPoCheck } = await supabaseAdmin
+        .from('purchase_orders')
+        .select('po_number')
+        .eq('po_number', unifiedPoNumber)
+        .limit(1);
+      if (existingPoCheck && existingPoCheck.length > 0) {
+        unifiedPoNumber = generateFreshPoNumber();
+      }
+
+      const sharedToken =
+        (typeof delivery_token === 'string' &&
+          delivery_token.trim() &&
+          delivery_token.trim() !== po_number
+          ? delivery_token.trim()
+          : '') || crypto.randomUUID().replace(/-/g, '').slice(0, 16);
       const cleanNotes = typeof notes === 'string' ? notes.trim() || null : null;
       const cleanPaymentType =
         typeof payment_type === 'string' ? payment_type.trim() || null : null;
       const poStatus = String(status || 'PENDING_APPROVAL').trim() || 'PENDING_APPROVAL';
-
-      const supabaseAdmin = getSupabaseAdmin();
 
       // Insert one row per item sharing the exact same po_number, supplier_id, status, created_by
       const insertRows = normalizedItems.map((it) => ({
@@ -214,6 +231,7 @@ export async function POST(req: Request) {
       };
 
       revalidateTag('purchase-orders', 'max');
+      revalidatePath('/suppliers');
       return NextResponse.json({ purchaseOrder: consolidatedPO });
     }
 
@@ -368,6 +386,14 @@ export async function DELETE(req: Request) {
     }
 
     const supabaseAdmin = getSupabaseAdmin();
+
+    // Remove any child payment schedule rows for this PO first so FK constraints never block deletion
+    await supabaseAdmin
+      .from('po_payments')
+      .delete()
+      .eq('po_number', poNumber)
+      .then(() => undefined, () => undefined);
+
     const { error } = await supabaseAdmin
       .from('purchase_orders')
       .delete()
@@ -381,6 +407,7 @@ export async function DELETE(req: Request) {
     }
 
     revalidateTag('purchase-orders', 'max');
+    revalidatePath('/suppliers');
     return NextResponse.json({ success: true, deletedPoNumber: poNumber });
   } catch (error: unknown) {
     console.error('[DELETE /api/purchase-orders] Error:', error);

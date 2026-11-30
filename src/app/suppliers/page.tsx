@@ -56,7 +56,7 @@ export default async function SuppliersPage() {
     const [sups, items, pos, supplierItems] = await Promise.all([
       getCachedSuppliers(),
       getCachedInventoryItems().catch(() => []),
-      getCachedPurchaseOrders().catch(() => []),
+      fetchPurchaseOrdersServer().catch(() => []),
       getCachedSupplierItems().catch(() => []),
     ]);
     initialSuppliers = sups;

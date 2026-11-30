@@ -201,7 +201,7 @@ export const initialPurchaseOrders: PurchaseOrder[] = [
   },
 ];
 
-let sessionPurchaseOrders: PurchaseOrder[] = [...initialPurchaseOrders];
+let sessionPurchaseOrders: PurchaseOrder[] = [];
 
 export function getSessionPurchaseOrders(): PurchaseOrder[] {
   return sessionPurchaseOrders;
@@ -212,6 +212,11 @@ export function addPurchaseOrderToSession(po: PurchaseOrder): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('ai_purchase_order_created', { detail: po }));
   }
+}
+
+export function removePurchaseOrderFromSession(poId: string): void {
+  const clean = String(poId || '').trim();
+  sessionPurchaseOrders = sessionPurchaseOrders.filter(p => p.id !== clean);
 }
 
 export function updateSessionPurchaseOrder(poId: string, updates: Partial<PurchaseOrder>): void {

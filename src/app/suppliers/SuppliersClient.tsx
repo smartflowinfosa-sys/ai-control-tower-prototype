@@ -11,7 +11,8 @@ import {
   SupplierQuote,
   PurchaseOrder,
   getSessionPurchaseOrders,
-  addPurchaseOrderToSession
+  addPurchaseOrderToSession,
+  removePurchaseOrderFromSession
 } from '@/lib/mockInventoryData';
 import {
   SupabaseSupplier,
@@ -27,6 +28,8 @@ import {
   fetchPurchaseOrders,
   createPurchaseOrder,
   createConsolidatedPurchaseOrder,
+  generateUniquePoNumber,
+  generateDeliveryToken,
   updatePurchaseOrderStatus,
   updatePurchaseOrderDetails,
   deletePurchaseOrder,
@@ -231,7 +234,7 @@ export default function SuppliersClient({
     return 'P1';
   });
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>(() =>
-    initialPurchaseOrders && initialPurchaseOrders.length > 0
+    Array.isArray(initialPurchaseOrders)
       ? (initialPurchaseOrders as unknown as PurchaseOrder[])
       : getSessionPurchaseOrders()
   );
@@ -251,7 +254,7 @@ export default function SuppliersClient({
   }, [initialSuppliers]);
 
   useEffect(() => {
-    if (initialPurchaseOrders && initialPurchaseOrders.length > 0) {
+    if (Array.isArray(initialPurchaseOrders)) {
       setPurchaseOrders(initialPurchaseOrders as unknown as PurchaseOrder[]);
     }
   }, [initialPurchaseOrders]);
@@ -262,28 +265,41 @@ export default function SuppliersClient({
     }
   }, [initialSupplierItems]);
 
-  // Only fetch on client mount when SSR cache did not already provide initial data
+  // Always refresh live Purchase Orders from Supabase on mount and when tab regains focus
   useEffect(() => {
-    if (!initialPurchaseOrders || initialPurchaseOrders.length === 0) {
+    const refreshLivePOs = () => {
       fetchPurchaseOrders()
-        .then(pos => {
-          if (pos && pos.length > 0) {
-            setPurchaseOrders(pos as unknown as PurchaseOrder[]);
+        .then((pos) => {
+          if (Array.isArray(pos)) {
+            const typed = pos as unknown as PurchaseOrder[];
+            setPurchaseOrders(typed);
+            setSelectedPO((prev) => {
+              if (!prev) return null;
+              const match = typed.find((p) => p.id === prev.id);
+              return match || prev;
+            });
           }
         })
         .catch(console.warn);
-    }
+    };
+
+    refreshLivePOs();
+    window.addEventListener('focus', refreshLivePOs);
 
     if (!initialSupplierItems || initialSupplierItems.length === 0) {
       fetchAllSupplierItems()
-        .then(items => {
+        .then((items) => {
           if (items && items.length > 0) {
             setAllSupplierItems(items);
           }
         })
         .catch(console.warn);
     }
-  }, [initialPurchaseOrders, initialSupplierItems]);
+
+    return () => {
+      window.removeEventListener('focus', refreshLivePOs);
+    };
+  }, [initialSupplierItems]);
 
   useEffect(() => {
     if (availableItems && availableItems.length > 0 && !analyzingItemId) {
@@ -1278,7 +1294,8 @@ export default function SuppliersClient({
 
     setIsSubmittingQuickOrder(true);
     try {
-      const poNum = `PO-${Math.floor(1000 + Math.random() * 9000)}`;
+      const poNum = generateUniquePoNumber(purchaseOrders.map((p) => p.id));
+      const uniqueDeliveryToken = generateDeliveryToken();
       const cleanNotes = createPONotes.trim() || null;
 
       // 1. Insert Consolidated Multi-Item Purchase Order under ONE po_number & ONE delivery_token
@@ -1290,7 +1307,7 @@ export default function SuppliersClient({
         created_by: authUser.id,
         notes: cleanNotes,
         payment_type: createPOPaymentType,
-        delivery_token: poNum,
+        delivery_token: uniqueDeliveryToken,
       });
 
       const createdPO: PurchaseOrder = {
@@ -1299,8 +1316,8 @@ export default function SuppliersClient({
         createdById: authUser.id,
         notes: cleanNotes,
         payment_type: createPOPaymentType,
-        delivery_token: poNum,
-        deliveryToken: poNum,
+        delivery_token: createdFromDB.delivery_token || uniqueDeliveryToken,
+        deliveryToken: createdFromDB.deliveryToken || uniqueDeliveryToken,
         items: preparedItems.map((it) => ({
           itemId: it.item_code,
           itemName: it.item_name,
@@ -1644,18 +1661,27 @@ export default function SuppliersClient({
 
   const handleConfirmDeletePO = async () => {
     if (!poToDelete || isDeletingPO) return;
+    const targetPoNumber = String((poToDelete as { po_number?: string }).po_number || poToDelete.id || '').trim();
     setIsDeletingPO(true);
     try {
-      await deletePurchaseOrder(poToDelete.id);
-      setPurchaseOrders(prev => prev.filter(p => p.id !== poToDelete.id));
-      if (selectedPO?.id === poToDelete.id) {
+      await deletePurchaseOrder(targetPoNumber);
+      removePurchaseOrderFromSession(targetPoNumber);
+      setPurchaseOrders((prev) =>
+        prev.filter(
+          (p) =>
+            p.id !== targetPoNumber &&
+            (p as { po_number?: string }).po_number !== targetPoNumber
+        )
+      );
+      setPoPayments((prev) => prev.filter((pay) => pay.po_number !== targetPoNumber));
+      if (selectedPO?.id === targetPoNumber) {
         setSelectedPO(null);
         setIsEditingPO(false);
       }
       showToast(
         lang === 'en'
-          ? `Purchase order (${poToDelete.id}) deleted permanently`
-          : `تم حذف أمر الشراء (${poToDelete.id}) نهائياً بنجاح`
+          ? `Purchase order (${targetPoNumber}) deleted permanently`
+          : `تم حذف أمر الشراء (${targetPoNumber}) نهائياً من قاعدة البيانات`
       );
       setPoToDelete(null);
     } catch (err: unknown) {
@@ -4643,13 +4669,19 @@ export default function SuppliersClient({
                   {/* 6. Status */}
                   <div className="bg-white/[0.04] border border-white/15 rounded-xl p-3 flex flex-col items-center justify-center text-center">
                     <span className="text-white/60 text-[11px] font-medium">{lang === 'en' ? 'Current Status' : 'الحالة الحالية'}</span>
-                    <span className="text-xs font-bold px-2.5 py-0.5 rounded-full border border-white/20 bg-white/15 text-white mt-1">
-                      {selectedPO.status === 'PENDING_APPROVAL' && (lang === 'en' ? 'Pending Approval' : 'بانتظار الموافقة')}
-                      {selectedPO.status === 'SENT' && (lang === 'en' ? 'Dispatched' : 'تم إرسال الإيميل')}
-                      {selectedPO.status === 'IN_TRANSIT' && (lang === 'en' ? 'In Transit' : 'جاري التوصيل')}
-                      {(selectedPO.status === 'DELIVERED' || selectedPO.status === 'تم الاستلام' || (selectedPO.status as string) === 'مكتمل' || (selectedPO.status as string) === 'completed') && (lang === 'en' ? 'Completed' : 'مكتمل')}
-                      {selectedPO.status === 'APPROVED' && (lang === 'en' ? 'Approved' : 'معتمد')}
-                    </span>
+                    {isPOArrived(selectedPO) ? (
+                      <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-full border border-emerald-300/50 bg-emerald-500/25 text-emerald-100 mt-1">
+                        {lang === 'en' ? 'Arrived at Warehouse' : 'وصل المستودع'}
+                      </span>
+                    ) : (
+                      <span className="text-xs font-bold px-2.5 py-0.5 rounded-full border border-white/20 bg-white/15 text-white mt-1">
+                        {selectedPO.status === 'PENDING_APPROVAL' && (lang === 'en' ? 'Pending Approval' : 'بانتظار الموافقة')}
+                        {selectedPO.status === 'SENT' && (lang === 'en' ? 'Dispatched' : 'تم إرسال الإيميل')}
+                        {selectedPO.status === 'IN_TRANSIT' && (lang === 'en' ? 'In Transit' : 'جاري التوصيل')}
+                        {(selectedPO.status === 'DELIVERED' || selectedPO.status === 'تم الاستلام' || (selectedPO.status as string) === 'مكتمل' || (selectedPO.status as string) === 'completed') && (lang === 'en' ? 'Completed' : 'مكتمل')}
+                        {selectedPO.status === 'APPROVED' && (lang === 'en' ? 'Approved' : 'معتمد')}
+                      </span>
+                    )}
                   </div>
 
                   {/* 7. Creator */}

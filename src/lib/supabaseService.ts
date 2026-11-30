@@ -940,6 +940,19 @@ export function generateDeliveryToken(): string {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`.slice(0, 16);
 }
 
+export function generateUniquePoNumber(existingIds?: Iterable<string>): string {
+  const existingSet = new Set(
+    existingIds ? Array.from(existingIds, (id) => String(id || '').trim().toUpperCase()) : []
+  );
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const candidate = `PO-${String(Date.now()).slice(-4)}${Math.floor(10 + Math.random() * 90)}`;
+    if (!existingSet.has(candidate.toUpperCase())) {
+      return candidate;
+    }
+  }
+  return `PO-${Date.now().toString().slice(-6)}`;
+}
+
 /**
  * Fetch all purchase orders from Supabase with joins to suppliers, inventory_items,
  * and resolved creator full names (`profiles.full_name` / `user_metadata.full_name` / `app_users`).
@@ -1149,8 +1162,8 @@ export async function createConsolidatedPurchaseOrder(poData: {
     throw new Error('يرجى إضافة صنف واحد على الأقل إلى أمر الشراء');
   }
 
-  const poNumber = poData.po_number || `PO-${Math.floor(1000 + Math.random() * 9000)}`;
-  const resolvedToken = (poData.delivery_token || '').trim() || poNumber;
+  const poNumber = poData.po_number || generateUniquePoNumber();
+  const resolvedToken = (poData.delivery_token || '').trim() || generateDeliveryToken();
 
   const res = await fetch('/api/purchase-orders', {
     method: 'POST',
@@ -1397,27 +1410,40 @@ export async function updatePurchaseOrderDetails(
 }
 
 /**
- * Permanently delete a Purchase Order from `public.purchase_orders` in Supabase.
+ * Permanently delete a Purchase Order (all rows sharing `po_number`) from `public.purchase_orders` in Supabase.
  */
 export async function deletePurchaseOrder(poNumber: string): Promise<void> {
+  const cleanPoNumber = String(poNumber || '').trim();
+  if (!cleanPoNumber) {
+    throw new Error('رقم أمر الشراء مطلوب للحذف');
+  }
+
+  // 1. Delete via direct Supabase client query first
+  await supabase
+    .from('po_payments')
+    .delete()
+    .eq('po_number', cleanPoNumber)
+    .then(() => undefined, () => undefined);
+
+  const { error: directErr } = await supabase
+    .from('purchase_orders')
+    .delete()
+    .eq('po_number', cleanPoNumber);
+
+  // 2. If running in browser, also call server DELETE API route (uses service role + revalidates Next.js cache)
   if (typeof window !== 'undefined') {
-    const res = await fetch(`/api/purchase-orders?po_number=${encodeURIComponent(poNumber)}`, {
+    const res = await fetch(`/api/purchase-orders?po_number=${encodeURIComponent(cleanPoNumber)}`, {
       method: 'DELETE',
     });
-    if (!res.ok) {
+    if (!res.ok && directErr) {
       const errJson = await res.json().catch(() => null);
-      throw new Error(errJson?.error || 'تعذر حذف أمر الشراء من قاعدة البيانات');
+      throw new Error(errJson?.error || directErr.message || 'تعذر حذف أمر الشراء من قاعدة البيانات');
     }
     return;
   }
 
-  const { error } = await supabase
-    .from('purchase_orders')
-    .delete()
-    .eq('po_number', poNumber);
-
-  if (error) {
-    throw new Error(`تعذر حذف أمر الشراء: ${error.message}`);
+  if (directErr) {
+    throw new Error(`تعذر حذف أمر الشراء: ${directErr.message}`);
   }
 }
 

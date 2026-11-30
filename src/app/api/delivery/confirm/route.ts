@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { revalidateTag } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
 import { createClient } from '@supabase/supabase-js';
 
 const ARRIVED_STATUS = 'وصل المستودع';
@@ -323,6 +323,7 @@ export async function POST(req: Request) {
     }
 
     revalidateTag('purchase-orders', 'max');
+    revalidatePath('/suppliers');
 
     // 4) Gather supplier name, item names, and admin emails
     let supplierName = 'المورد المعتمد';
