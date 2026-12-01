@@ -22,7 +22,9 @@ export async function POST(req: Request) {
       body?.google_maps_url ||
         (gps_location ? `https://maps.google.com/?q=${gps_location}` : 'غير متاح')
     ).trim();
-    const photo_url = String(body?.photo_url || '').trim();
+    const photo_url = String(body?.photo_url || body?.image_url || body?.delivery_proof_url || '').trim();
+    const image_url = String(body?.image_url || photo_url).trim();
+    const delivery_proof_url = String(body?.delivery_proof_url || photo_url).trim();
     const items_summary = body?.items_summary ? String(body.items_summary).trim() : undefined;
     const arrived_at_formatted = body?.arrived_at_formatted
       ? String(body.arrived_at_formatted).trim()
@@ -39,6 +41,8 @@ export async function POST(req: Request) {
       gps_location,
       google_maps_url,
       photo_url,
+      image_url,
+      delivery_proof_url,
       ...(items_summary ? { items_summary } : {}),
       ...(arrived_at_formatted ? { arrived_at_formatted } : {}),
     });

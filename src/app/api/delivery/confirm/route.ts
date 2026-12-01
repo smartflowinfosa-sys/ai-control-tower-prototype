@@ -421,6 +421,8 @@ export async function POST(req: Request) {
       gps_location: cleanGps || '',
       google_maps_url: mapsUrl,
       photo_url: publicUrl,
+      image_url: publicUrl,
+      delivery_proof_url: publicUrl,
       items_summary: itemsSummary,
       arrived_at_formatted: arrivedAtFormatted,
     });

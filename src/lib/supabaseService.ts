@@ -163,37 +163,57 @@ export function sortSuppliersByDefault(list: SupabaseSupplier[]): SupabaseSuppli
  * Fetch all inventory items from the Supabase database with joined supplier mappings in a single query
  */
 export async function fetchInventoryItems(): Promise<SupabaseInventoryItem[]> {
-  let { data, error } = await supabase
-    .from('inventory_items')
-    .select(`
-      *,
-      supplier_items (
-        supplier_id,
-        price,
-        is_available,
-        suppliers (
-          id,
-          name_ar,
-          name_en,
-          delivery_time_hours
-        )
-      )
-    `)
-    .order('item_code', { ascending: true });
+  const [invRes, supItemsRes, supsRes] = await Promise.all([
+    supabase.from('inventory_items').select('*').order('item_code', { ascending: true }),
+    supabase.from('supplier_items').select('supplier_id, inventory_item_code, price, is_available'),
+    supabase.from('suppliers').select('id, name_ar, name_en, delivery_time_hours'),
+  ]);
 
-  if (error) {
-    const fallback = await supabase
-      .from('inventory_items')
-      .select('*')
-      .order('item_code', { ascending: true });
-    data = fallback.data as typeof data;
-    error = fallback.error;
+  if (invRes.error) {
+    console.error('Error in fetchInventoryItems from Supabase:', invRes.error);
+    throw new Error(invRes.error.message);
+  }
+  if (supItemsRes.error) {
+    console.error('Error fetching supplier_items in fetchInventoryItems:', supItemsRes.error);
+  }
+  if (supsRes.error) {
+    console.error('Error fetching suppliers in fetchInventoryItems:', supsRes.error);
   }
 
-  if (error) {
-    console.error('Error in fetchInventoryItems from Supabase:', error.message);
-    throw new Error(error.message);
+  const supMap = new Map<string, { id: string; name_ar: string; name_en: string; delivery_time_hours: number }>();
+  for (const s of (supsRes.data || []) as Array<{ id: string; name_ar?: string; name_en?: string; delivery_time_hours?: number }>) {
+    if (s.id) {
+      supMap.set(String(s.id), {
+        id: String(s.id),
+        name_ar: s.name_ar || '',
+        name_en: s.name_en || '',
+        delivery_time_hours: Number(s.delivery_time_hours ?? 48),
+      });
+    }
   }
+
+  const relsByCode = new Map<string, SupabaseInventoryItem['supplier_items']>();
+  for (const si of (supItemsRes.data || []) as Array<{ supplier_id: string; inventory_item_code: string; price?: number; is_available?: boolean }>) {
+    const code = String(si.inventory_item_code || '').trim().toUpperCase();
+    if (!code) continue;
+    const sup = supMap.get(String(si.supplier_id));
+    const list = relsByCode.get(code) || [];
+    list.push({
+      supplier_id: si.supplier_id,
+      price: Number(si.price ?? 0),
+      is_available: Boolean(si.is_available ?? true),
+      suppliers: sup,
+    });
+    relsByCode.set(code, list);
+  }
+
+  const data = (invRes.data || []).map((row: any) => {
+    const codeUpper = String(row.item_code || '').trim().toUpperCase();
+    return {
+      ...row,
+      supplier_items: relsByCode.get(codeUpper) || [],
+    };
+  });
 
   // Strictly preserve live current_stock, reorder_level, and consumed_quantity from Supabase.
   // Only map lead_time_days from joined supplier delivery_time_hours or LEAD_TIME_DAYS policy.
@@ -981,33 +1001,33 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
 
   const { data, error } = await supabase
     .from('purchase_orders')
-    .select(`
-      po_number,
-      supplier_id,
-      inventory_item_code,
-      quantity,
-      total_cost,
-      status,
-      created_at,
-      created_by,
-      invoice_url,
-      receiver_signature,
-      suppliers (
-        id,
-        name_ar,
-        name_en
-      ),
-      inventory_items (
-        item_code,
-        item_name_ar,
-        category_ar
-      )
-    `)
+    .select('*')
     .order('created_at', { ascending: false });
 
   if (error) {
     console.error('Failed to fetch purchase orders from Supabase:', error);
     throw new Error(`خطأ في جلب أوامر الشراء من Supabase: ${error.message}`);
+  }
+
+  const [supRes, invRes] = await Promise.all([
+    supabase.from('suppliers').select('id, name_ar, name_en'),
+    supabase.from('inventory_items').select('item_code, item_name_ar, category_ar'),
+  ]);
+  if (supRes.error) {
+    console.error('Failed to fetch suppliers in fetchPurchaseOrders:', supRes.error);
+  }
+  if (invRes.error) {
+    console.error('Failed to fetch inventory_items in fetchPurchaseOrders:', invRes.error);
+  }
+
+  const supplierMap = new Map<string, { id: string; name_ar?: string; name_en?: string }>();
+  for (const s of (supRes.data || []) as Array<{ id: string; name_ar?: string; name_en?: string }>) {
+    if (s.id) supplierMap.set(String(s.id), s);
+  }
+  const inventoryMap = new Map<string, { item_code: string; item_name_ar?: string; category_ar?: string }>();
+  for (const i of (invRes.data || []) as Array<{ item_code: string; item_name_ar?: string; category_ar?: string }>) {
+    const k = String(i.item_code || '').trim().toUpperCase();
+    if (k) inventoryMap.set(k, i);
   }
 
   const rows = data || [];
@@ -1057,11 +1077,16 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
   const legacyTokens = new Set(['', 'human', 'ai_agent', 'ai agent', 'system user', 'مستخدم النظام', 'موظف المشتريات']);
 
   for (const row of rows as any[]) {
-    const sup = Array.isArray(row.suppliers) ? row.suppliers[0] : row.suppliers;
-    const inv = Array.isArray(row.inventory_items) ? row.inventory_items[0] : row.inventory_items;
-    const supName = sup?.name_ar || sup?.name_en || 'المورد المعتمد';
+    const sup = row.supplier_id ? supplierMap.get(String(row.supplier_id)) : undefined;
     const code = String(row.inventory_item_code || '').trim().toUpperCase();
-    const itemName = inv?.item_name_ar || code || 'صنف توريد';
+    const inv = code ? inventoryMap.get(code) : undefined;
+    const supName = sup?.name_ar || sup?.name_en || 'المورد المعتمد';
+    const jsonItemsList = Array.isArray(row.items) ? row.items : [];
+    const itemName =
+      inv?.item_name_ar ||
+      (jsonItemsList[0]?.item_name ? String(jsonItemsList[0].item_name) : '') ||
+      code ||
+      'صنف توريد';
     const qty = Number(row.quantity) || 0;
     const cost = Number(row.total_cost) || 0;
     const poNum = String(row.po_number || '').trim();
@@ -1275,17 +1300,7 @@ export async function createPurchaseOrder(poData: {
       created_at,
       created_by,
       invoice_url,
-      receiver_signature,
-      suppliers (
-        id,
-        name_ar,
-        name_en
-      ),
-      inventory_items (
-        item_code,
-        item_name_ar,
-        category_ar
-      )
+      receiver_signature
     `;
 
   const basePayload = {
@@ -1310,9 +1325,17 @@ export async function createPurchaseOrder(poData: {
   }
 
   const rowData = data as any;
-  const sup = Array.isArray(rowData.suppliers) ? rowData.suppliers[0] : rowData.suppliers;
-  const inv = Array.isArray(rowData.inventory_items) ? rowData.inventory_items[0] : rowData.inventory_items;
   const code = String(rowData.inventory_item_code || '').trim().toUpperCase();
+  const [supLookup, invLookup] = await Promise.all([
+    rowData.supplier_id
+      ? supabase.from('suppliers').select('id, name_ar, name_en').eq('id', rowData.supplier_id).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    code
+      ? supabase.from('inventory_items').select('item_code, item_name_ar').eq('item_code', code).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+  const sup = supLookup.data as { id?: string; name_ar?: string; name_en?: string } | null;
+  const inv = invLookup.data as { item_code?: string; item_name_ar?: string } | null;
   const itemName = inv?.item_name_ar || code || 'صنف توريد';
   const qty = Number(rowData.quantity) || 0;
 
@@ -1906,36 +1929,52 @@ export interface SupabaseSupplierItem {
  * Fetch all supplier-item relationships from `supplier_items` in Supabase
  */
 export async function fetchAllSupplierItems(): Promise<SupabaseSupplierItem[]> {
-  const { data, error } = await supabase
-    .from('supplier_items')
-    .select(`
-      id,
-      supplier_id,
-      inventory_item_code,
-      price,
-      is_available,
-      suppliers (
-        id,
-        name_ar,
-        name_en,
-        delivery_time_hours,
-        rating,
-        location_ar
-      ),
-      inventory_items (
-        item_code,
-        item_name_ar,
-        item_name_en,
-        cost_per_unit
-      )
-    `);
+  const [siRes, supRes, invRes] = await Promise.all([
+    supabase
+      .from('supplier_items')
+      .select('id, supplier_id, inventory_item_code, price, is_available'),
+    supabase
+      .from('suppliers')
+      .select('id, name_ar, name_en, delivery_time_hours, rating, location_ar'),
+    supabase
+      .from('inventory_items')
+      .select('item_code, item_name_ar, item_name_en, cost_per_unit'),
+  ]);
 
-  if (error) {
-    console.error('Failed to fetch supplier_items from Supabase:', error);
+  if (siRes.error) {
+    console.error('Failed to fetch supplier_items from Supabase:', siRes.error);
     return [];
   }
+  if (supRes.error) {
+    console.error('Failed to fetch suppliers in fetchAllSupplierItems:', supRes.error);
+  }
+  if (invRes.error) {
+    console.error('Failed to fetch inventory_items in fetchAllSupplierItems:', invRes.error);
+  }
 
-  return (data || []) as unknown as SupabaseSupplierItem[];
+  const supMap = new Map<string, SupabaseSupplierItem['suppliers']>();
+  for (const s of (supRes.data || []) as Array<NonNullable<SupabaseSupplierItem['suppliers']>>) {
+    if (s.id) supMap.set(String(s.id), s);
+  }
+
+  const invMap = new Map<string, SupabaseSupplierItem['inventory_items']>();
+  for (const i of (invRes.data || []) as Array<NonNullable<SupabaseSupplierItem['inventory_items']>>) {
+    const k = String(i.item_code || '').trim().toUpperCase();
+    if (k) invMap.set(k, i);
+  }
+
+  return ((siRes.data || []) as any[]).map((row) => {
+    const code = String(row.inventory_item_code || '').trim().toUpperCase();
+    return {
+      id: row.id,
+      supplier_id: row.supplier_id,
+      inventory_item_code: row.inventory_item_code,
+      price: Number(row.price ?? 0),
+      is_available: Boolean(row.is_available ?? true),
+      suppliers: row.supplier_id ? supMap.get(String(row.supplier_id)) : undefined,
+      inventory_items: code ? invMap.get(code) : undefined,
+    } as SupabaseSupplierItem;
+  });
 }
 
 /**
@@ -1948,33 +1987,37 @@ export async function fetchSuppliersForItem(itemCode: string): Promise<Array<{ i
 
   const { data, error } = await supabase
     .from('supplier_items')
-    .select(`
-      supplier_id,
-      inventory_item_code,
-      suppliers (
-        id,
-        name_ar,
-        name_en
-      )
-    `)
+    .select('supplier_id, inventory_item_code')
     .eq('inventory_item_code', code);
 
   if (error) {
-    console.error('Failed to fetch suppliers for item from Supabase:', error.message);
+    console.error('Failed to fetch suppliers for item from Supabase:', error);
+    return [];
+  }
+
+  const supplierIds = Array.from(
+    new Set((data || []).map((r: any) => String(r.supplier_id || '').trim()).filter(Boolean))
+  );
+  if (supplierIds.length === 0) return [];
+
+  const { data: supsData, error: supsError } = await supabase
+    .from('suppliers')
+    .select('id, name_ar, name_en')
+    .in('id', supplierIds);
+
+  if (supsError) {
+    console.error('Failed to fetch supplier details in fetchSuppliersForItem:', supsError);
     return [];
   }
 
   const result: Array<{ id: string; name: string }> = [];
   const seen = new Set<string>();
 
-  for (const row of (data || []) as any[]) {
-    const sup = row.suppliers;
-    if (sup) {
-      const name = (sup.name_ar || sup.name_en || '').trim();
-      if (name && !seen.has(name)) {
-        seen.add(name);
-        result.push({ id: sup.id, name });
-      }
+  for (const sup of (supsData || []) as Array<{ id: string; name_ar?: string; name_en?: string }>) {
+    const name = (sup.name_ar || sup.name_en || '').trim();
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      result.push({ id: sup.id, name });
     }
   }
 
@@ -1997,33 +2040,33 @@ export interface SupplierItemRecord {
  * Fetch certified items strictly for a supplier from `supplier_items` junction table joined with `inventory_items`
  */
 export async function fetchSupplierItems(supplierId: string): Promise<SupplierItemRecord[]> {
-  const { data, error } = await supabase
-    .from('supplier_items')
-    .select(`
-      id,
-      supplier_id,
-      inventory_item_code,
-      price,
-      is_available,
-      inventory_items (
-        item_code,
-        item_name_ar,
-        item_name_en,
-        category_ar,
-        category_en,
-        current_stock,
-        cost_per_unit
-      )
-    `)
-    .eq('supplier_id', supplierId);
+  const [siRes, invRes] = await Promise.all([
+    supabase
+      .from('supplier_items')
+      .select('id, supplier_id, inventory_item_code, price, is_available')
+      .eq('supplier_id', supplierId),
+    supabase
+      .from('inventory_items')
+      .select('item_code, item_name_ar, item_name_en, category_ar, category_en, current_stock, cost_per_unit'),
+  ]);
 
-  if (error) {
-    console.error('Failed to fetch supplier items from Supabase:', error);
-    throw new Error(`خطأ في جلب أصناف المورد من Supabase: ${error.message}`);
+  if (siRes.error) {
+    console.error('Failed to fetch supplier items from Supabase:', siRes.error);
+    throw new Error(`خطأ في جلب أصناف المورد من Supabase: ${siRes.error.message}`);
+  }
+  if (invRes.error) {
+    console.error('Failed to fetch inventory_items in fetchSupplierItems:', invRes.error);
   }
 
-  return (data || []).map((row: any) => {
-    const inv = Array.isArray(row.inventory_items) ? row.inventory_items[0] : row.inventory_items;
+  const invMap = new Map<string, any>();
+  for (const inv of (invRes.data || []) as any[]) {
+    const k = String(inv.item_code || '').trim().toUpperCase();
+    if (k) invMap.set(k, inv);
+  }
+
+  return (siRes.data || []).map((row: any) => {
+    const code = String(row.inventory_item_code || '').trim().toUpperCase();
+    const inv = code ? invMap.get(code) : undefined;
     return {
       id: row.id,
       supplier_id: row.supplier_id,
@@ -2058,21 +2101,7 @@ export async function addSupplierItem(
       price: parsedPrice,
       is_available: true,
     }])
-    .select(`
-      id,
-      supplier_id,
-      inventory_item_code,
-      price,
-      is_available,
-      inventory_items (
-        item_code,
-        item_name_ar,
-        item_name_en,
-        category_ar,
-        current_stock,
-        cost_per_unit
-      )
-    `)
+    .select('id, supplier_id, inventory_item_code, price, is_available')
     .single();
 
   if (error) {
@@ -2080,7 +2109,17 @@ export async function addSupplierItem(
     throw new Error(`تعذر حفظ الصنف للمورد في قاعدة البيانات: ${error.message}`);
   }
 
-  const inv = (data as any)?.inventory_items;
+  const { data: invData, error: invError } = await supabase
+    .from('inventory_items')
+    .select('item_code, item_name_ar, item_name_en, category_ar, current_stock, cost_per_unit')
+    .eq('item_code', data.inventory_item_code)
+    .maybeSingle();
+
+  if (invError) {
+    console.error('Failed to lookup inventory_item in addSupplierItem:', invError);
+  }
+
+  const inv = invData as any;
   const newItem: SupplierItemRecord = {
     id: data.id,
     supplier_id: data.supplier_id,

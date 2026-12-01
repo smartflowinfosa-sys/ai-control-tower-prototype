@@ -137,57 +137,50 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
 
   let { data, error } = await supabaseAdmin
     .from('purchase_orders')
-    .select(`
-      *,
-      suppliers (
-        id,
-        name_ar,
-        name_en
-      ),
-      inventory_items (
-        item_code,
-        item_name_ar,
-        category_ar
-      )
-    `)
+    .select('*')
     .order('created_at', { ascending: false });
 
   if (error) {
+    console.error('[fetchPurchaseOrdersServer] Primary select(*) error:', error);
     const fallback = await supabaseAdmin
       .from('purchase_orders')
-      .select(`
-        po_number,
-        supplier_id,
-        inventory_item_code,
-        quantity,
-        total_cost,
-        status,
-        created_at,
-        created_by,
-        invoice_url,
-        receiver_signature,
-        suppliers (
-          id,
-          name_ar,
-          name_en
-        ),
-        inventory_items (
-          item_code,
-          item_name_ar,
-          category_ar
-        )
-      `)
+      .select(
+        'po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at, created_by, invoice_url, receiver_signature, items, notes, delivery_token, arrival_photo_url, arrival_gps, arrived_at'
+      )
       .order('created_at', { ascending: false });
     data = fallback.data as typeof data;
     error = fallback.error;
   }
 
   if (error) {
-    console.error('[fetchPurchaseOrdersServer] Supabase query error:', error.message);
+    console.error('[fetchPurchaseOrdersServer] Supabase query error:', error);
     throw new Error(`خطأ في جلب أوامر الشراء من Supabase: ${error.message}`);
   }
 
   const rows = (data || []) as RawPurchaseOrderRow[];
+
+  // Fetch suppliers & inventory_items separately (no PostgREST FK join required)
+  const [supRes, invRes] = await Promise.all([
+    supabaseAdmin.from('suppliers').select('id, name_ar, name_en'),
+    supabaseAdmin.from('inventory_items').select('item_code, item_name_ar, category_ar'),
+  ]);
+  if (supRes.error) {
+    console.error('[fetchPurchaseOrdersServer] suppliers lookup error:', supRes.error);
+  }
+  if (invRes.error) {
+    console.error('[fetchPurchaseOrdersServer] inventory_items lookup error:', invRes.error);
+  }
+
+  const supplierMap = new Map<string, { id: string; name_ar?: string; name_en?: string }>();
+  for (const s of (supRes.data || []) as Array<{ id: string; name_ar?: string; name_en?: string }>) {
+    if (s.id) supplierMap.set(String(s.id), s);
+  }
+  const inventoryMap = new Map<string, { item_code: string; item_name_ar?: string; category_ar?: string }>();
+  for (const i of (invRes.data || []) as Array<{ item_code: string; item_name_ar?: string; category_ar?: string }>) {
+    const k = String(i.item_code || '').trim().toUpperCase();
+    if (k) inventoryMap.set(k, i);
+  }
+
   const creatorIds = rows
     .map(r => String(r.created_by || '').trim())
     .filter(val => isUuidString(val));
@@ -197,10 +190,10 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
   const jsonBuiltPOs = new Set<string>();
 
   for (const row of rows) {
-    const sup = Array.isArray(row.suppliers) ? row.suppliers[0] : row.suppliers;
-    const inv = Array.isArray(row.inventory_items) ? row.inventory_items[0] : row.inventory_items;
-    const supName = sup?.name_ar || sup?.name_en || 'المورد المعتمد';
+    const sup = row.supplier_id ? supplierMap.get(String(row.supplier_id)) : undefined;
     const code = String(row.inventory_item_code || '').trim().toUpperCase();
+    const inv = code ? inventoryMap.get(code) : undefined;
+    const supName = sup?.name_ar || sup?.name_en || 'المورد المعتمد';
     const itemName = inv?.item_name_ar || code || 'صنف توريد';
     const qty = Number(row.quantity) || 0;
     const cost = Number(row.total_cost) || 0;
@@ -420,17 +413,7 @@ export async function createPurchaseOrderServer(
       created_at,
       created_by,
       invoice_url,
-      receiver_signature,
-      suppliers (
-        id,
-        name_ar,
-        name_en
-      ),
-      inventory_items (
-        item_code,
-        item_name_ar,
-        category_ar
-      )
+      receiver_signature
     `;
 
   const payload = {
@@ -477,9 +460,17 @@ export async function createPurchaseOrderServer(
     nameMap.get(userId) || sanitizeCreatorName(fallbackDisplayName) || '';
 
   const rowData = data as RawPurchaseOrderRow;
-  const sup = Array.isArray(rowData.suppliers) ? rowData.suppliers[0] : rowData.suppliers;
-  const inv = Array.isArray(rowData.inventory_items) ? rowData.inventory_items[0] : rowData.inventory_items;
   const code = String(rowData.inventory_item_code || '').trim().toUpperCase();
+  const [supLookup, invLookup] = await Promise.all([
+    rowData.supplier_id
+      ? supabaseAdmin.from('suppliers').select('id, name_ar, name_en').eq('id', rowData.supplier_id).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+    code
+      ? supabaseAdmin.from('inventory_items').select('item_code, item_name_ar').eq('item_code', code).maybeSingle()
+      : Promise.resolve({ data: null, error: null }),
+  ]);
+  const sup = supLookup.data as { id?: string; name_ar?: string; name_en?: string } | null;
+  const inv = invLookup.data as { item_code?: string; item_name_ar?: string } | null;
   const itemName = inv?.item_name_ar || code || 'صنف توريد';
   const qty = Number(rowData.quantity) || 0;
 

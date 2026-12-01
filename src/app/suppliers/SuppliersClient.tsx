@@ -470,6 +470,8 @@ export default function SuppliersClient({
           gps_location: arrivalGps,
           google_maps_url: googleMapsUrl,
           photo_url: arrivalPhoto,
+          image_url: arrivalPhoto,
+          delivery_proof_url: arrivalPhoto,
           items_summary: itemsSummary,
           arrived_at_formatted: formatArrivalTimestampEnglish(arrivalTime),
         }),
@@ -5845,7 +5847,9 @@ export default function SuppliersClient({
                     selectedPO.arrival_photo_url || selectedPO.arrivalPhotoUrl || null;
                   const arrivalTime = selectedPO.arrived_at || selectedPO.arrivedAt || null;
                   const arrivalGps = selectedPO.arrival_gps || selectedPO.arrivalGps || null;
-                  const hasDriverProof = Boolean(arrivalPhoto || arrivalTime);
+                  const hasDriverProof = Boolean(
+                    arrivalPhoto || arrivalTime || arrivalGps || isPOArrived(selectedPO)
+                  );
 
                   return (
                     <div

@@ -55,9 +55,18 @@ export default async function SuppliersPage() {
   try {
     const [sups, items, pos, supplierItems] = await Promise.all([
       getCachedSuppliers(),
-      getCachedInventoryItems().catch(() => []),
-      fetchPurchaseOrdersServer().catch(() => []),
-      getCachedSupplierItems().catch(() => []),
+      getCachedInventoryItems().catch((err) => {
+        console.error('[SuppliersPage] getCachedInventoryItems error:', err);
+        return [];
+      }),
+      fetchPurchaseOrdersServer().catch((err) => {
+        console.error('[SuppliersPage] fetchPurchaseOrdersServer error:', err);
+        return [];
+      }),
+      getCachedSupplierItems().catch((err) => {
+        console.error('[SuppliersPage] getCachedSupplierItems error:', err);
+        return [];
+      }),
     ]);
     initialSuppliers = sups;
     initialInventoryItems = items;

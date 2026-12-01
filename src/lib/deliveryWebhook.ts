@@ -17,6 +17,8 @@ export interface DeliveryProofWebhookPayload {
   gps_location: string;
   google_maps_url: string;
   photo_url: string;
+  image_url?: string;
+  delivery_proof_url?: string;
   items_summary?: string;
   arrived_at_formatted?: string;
 }
@@ -25,11 +27,16 @@ export async function sendDeliveryProofToN8n(
   payload: DeliveryProofWebhookPayload
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
   const webhookUrl = getDeliveryProofWebhookUrl();
+  const normalizedPayload: DeliveryProofWebhookPayload = {
+    ...payload,
+    image_url: payload.image_url ?? payload.photo_url,
+    delivery_proof_url: payload.delivery_proof_url ?? payload.photo_url,
+  };
   try {
     const res = await fetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(normalizedPayload),
     });
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
