@@ -1,6 +1,7 @@
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import type { SupabasePurchaseOrder } from '@/lib/supabaseService';
 import { isUuidString, sanitizeCreatorName } from '@/lib/poAuth';
+import { extractDriverPhotoUrl } from '@/lib/deliveryWebhook';
 
 const LEGACY_TOKENS = new Set([
   '',
@@ -296,8 +297,8 @@ export async function fetchPurchaseOrdersServer(): Promise<SupabasePurchaseOrder
         payment_type: row.payment_type || undefined,
         delivery_token: row.delivery_token || undefined,
         deliveryToken: row.delivery_token || undefined,
-        arrival_photo_url: row.arrival_photo_url || undefined,
-        arrivalPhotoUrl: row.arrival_photo_url || undefined,
+        arrival_photo_url: extractDriverPhotoUrl(row) || row.arrival_photo_url || undefined,
+        arrivalPhotoUrl: extractDriverPhotoUrl(row) || row.arrival_photo_url || undefined,
         arrival_gps: row.arrival_gps || undefined,
         arrivalGps: row.arrival_gps || undefined,
         arrived_at: row.arrived_at || undefined,

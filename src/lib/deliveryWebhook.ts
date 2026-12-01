@@ -18,19 +18,110 @@ export interface DeliveryProofWebhookPayload {
   google_maps_url: string;
   photo_url: string;
   image_url?: string;
+  delivery_photo_url?: string;
+  arrival_photo_url?: string;
   delivery_proof_url?: string;
+  proof_url?: string;
   items_summary?: string;
   arrived_at_formatted?: string;
+}
+
+const HTTP_URL_REGEX = /^https?:\/\/\S+$/i;
+
+function asHttpUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return HTTP_URL_REGEX.test(trimmed) ? trimmed : '';
+}
+
+function extractUrlFromNestedObject(obj: unknown, keys: string[]): string {
+  if (!obj) return '';
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        return extractUrlFromNestedObject(JSON.parse(trimmed), keys);
+      } catch {
+        return '';
+      }
+    }
+    const match = trimmed.match(/https?:\/\/[^\s"'<>]+/i);
+    return match ? asHttpUrl(match[0]) : '';
+  }
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      const found = extractUrlFromNestedObject(item, keys);
+      if (found) return found;
+    }
+    return '';
+  }
+  if (typeof obj === 'object') {
+    const rec = obj as Record<string, unknown>;
+    for (const k of keys) {
+      const candidate = asHttpUrl(rec[k]);
+      if (candidate) return candidate;
+    }
+  }
+  return '';
+}
+
+/**
+ * Resolves the driver arrival photo URL from any top-level column, camelCase alias,
+ * or nested `items` / `notes` JSONB field on a purchase order record.
+ */
+export function extractDriverPhotoUrl(poRecord: unknown): string {
+  if (!poRecord || typeof poRecord !== 'object') return '';
+  const po = poRecord as Record<string, unknown>;
+
+  const topLevelKeys = [
+    'delivery_photo_url',
+    'arrival_photo_url',
+    'arrivalPhotoUrl',
+    'delivery_proof_url',
+    'proof_photo_url',
+    'proof_image_url',
+    'photo_url',
+    'image_url',
+    'proof_url',
+  ];
+
+  for (const key of topLevelKeys) {
+    const url = asHttpUrl(po[key]);
+    if (url) return url;
+  }
+
+  const nestedKeys = [
+    'photo_url',
+    'delivery_photo_url',
+    'arrival_photo_url',
+    'proof_url',
+    'image_url',
+    'delivery_proof_url',
+  ];
+
+  const fromItems = extractUrlFromNestedObject(po.items, nestedKeys);
+  if (fromItems) return fromItems;
+
+  const fromNotes = extractUrlFromNestedObject(po.notes, nestedKeys);
+  if (fromNotes) return fromNotes;
+
+  return '';
 }
 
 export async function sendDeliveryProofToN8n(
   payload: DeliveryProofWebhookPayload
 ): Promise<{ ok: boolean; status?: number; error?: string }> {
   const webhookUrl = getDeliveryProofWebhookUrl();
+  const resolvedPhotoUrl = extractDriverPhotoUrl(payload) || asHttpUrl(payload.photo_url);
   const normalizedPayload: DeliveryProofWebhookPayload = {
     ...payload,
-    image_url: payload.image_url ?? payload.photo_url,
-    delivery_proof_url: payload.delivery_proof_url ?? payload.photo_url,
+    photo_url: resolvedPhotoUrl,
+    image_url: resolvedPhotoUrl,
+    delivery_photo_url: resolvedPhotoUrl,
+    arrival_photo_url: resolvedPhotoUrl,
+    delivery_proof_url: resolvedPhotoUrl,
+    proof_url: resolvedPhotoUrl,
   };
   try {
     const res = await fetch(webhookUrl, {

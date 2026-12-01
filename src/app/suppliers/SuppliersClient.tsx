@@ -4,6 +4,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import Link from 'next/link';
 import GlassSelect from '@/components/common/GlassSelect';
+import { extractDriverPhotoUrl } from '@/lib/deliveryWebhook';
 import { useLanguage } from '@/components/common/LanguageContext';
 import {
   initialInventoryItems as mockInventoryItems,
@@ -447,7 +448,7 @@ export default function SuppliersClient({
 
   const handleResendArrivalWebhook = async (po: PurchaseOrder) => {
     if (isResendingArrivalWebhook) return;
-    const arrivalPhoto = po.arrival_photo_url || po.arrivalPhotoUrl || '';
+    const arrivalPhoto = extractDriverPhotoUrl(po);
     const arrivalTime = po.arrived_at || po.arrivedAt || new Date().toISOString();
     const arrivalGps = po.arrival_gps || po.arrivalGps || '';
     const googleMapsUrl = arrivalGps
@@ -471,7 +472,10 @@ export default function SuppliersClient({
           google_maps_url: googleMapsUrl,
           photo_url: arrivalPhoto,
           image_url: arrivalPhoto,
+          delivery_photo_url: arrivalPhoto,
+          arrival_photo_url: arrivalPhoto,
           delivery_proof_url: arrivalPhoto,
+          proof_url: arrivalPhoto,
           items_summary: itemsSummary,
           arrived_at_formatted: formatArrivalTimestampEnglish(arrivalTime),
         }),
@@ -5843,8 +5847,7 @@ export default function SuppliersClient({
                 {(() => {
                   const poTokenOrNumber =
                     selectedPO.delivery_token || selectedPO.deliveryToken || selectedPO.id;
-                  const arrivalPhoto =
-                    selectedPO.arrival_photo_url || selectedPO.arrivalPhotoUrl || null;
+                  const arrivalPhoto = extractDriverPhotoUrl(selectedPO) || null;
                   const arrivalTime = selectedPO.arrived_at || selectedPO.arrivedAt || null;
                   const arrivalGps = selectedPO.arrival_gps || selectedPO.arrivalGps || null;
                   const hasDriverProof = Boolean(

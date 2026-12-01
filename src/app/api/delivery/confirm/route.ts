@@ -255,6 +255,7 @@ export async function POST(req: Request) {
       quantity?: number | null;
       arrived_at?: string | null;
       arrival_photo_url?: string | null;
+      items?: Array<Record<string, unknown>> | null;
     }>;
 
     const alreadyArrived = rowsTyped.find((r) => Boolean(r.arrived_at));
@@ -322,6 +323,40 @@ export async function POST(req: Request) {
         { status: 500 }
       );
     }
+
+    // Best-effort persist into optional photo columns and items JSONB metadata so the URL is always retrievable
+    await Promise.all([
+      supabase
+        .from('purchase_orders')
+        .update({ delivery_photo_url: publicUrl })
+        .or(`po_number.ilike.${token},delivery_token.ilike.${token}`)
+        .then(() => undefined, () => undefined),
+      supabase
+        .from('purchase_orders')
+        .update({ photo_url: publicUrl })
+        .or(`po_number.ilike.${token},delivery_token.ilike.${token}`)
+        .then(() => undefined, () => undefined),
+      ...(Array.isArray(rowsTyped[0]?.items) && rowsTyped[0].items.length > 0
+        ? [
+            supabase
+              .from('purchase_orders')
+              .update({
+                items: rowsTyped[0].items.map((it, idx) =>
+                  idx === 0
+                    ? {
+                        ...it,
+                        arrival_photo_url: publicUrl,
+                        delivery_photo_url: publicUrl,
+                        photo_url: publicUrl,
+                      }
+                    : it
+                ),
+              })
+              .or(`po_number.ilike.${token},delivery_token.ilike.${token}`)
+              .then(() => undefined, () => undefined),
+          ]
+        : []),
+    ]);
 
     revalidateTag('purchase-orders', 'max');
     revalidatePath('/suppliers');
@@ -422,7 +457,10 @@ export async function POST(req: Request) {
       google_maps_url: mapsUrl,
       photo_url: publicUrl,
       image_url: publicUrl,
+      delivery_photo_url: publicUrl,
+      arrival_photo_url: publicUrl,
       delivery_proof_url: publicUrl,
+      proof_url: publicUrl,
       items_summary: itemsSummary,
       arrived_at_formatted: arrivedAtFormatted,
     });

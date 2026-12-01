@@ -2,6 +2,7 @@ import { supabase } from './supabase';
 import { getSessionPurchaseOrders, updateSessionPurchaseOrder } from './mockInventoryData';
 import { compareItemCodes, getStockPolicy, CARTON_SIZES } from '@/constants/inventoryCodes';
 import { isUuidString, sanitizeCreatorName } from '@/lib/poAuth';
+import { extractDriverPhotoUrl } from '@/lib/deliveryWebhook';
 
 export interface SupabaseInventoryItem {
   item_code: string;
@@ -1129,8 +1130,8 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
         receiver_signature: row.receiver_signature || undefined,
         delivery_token: row.delivery_token || undefined,
         deliveryToken: row.delivery_token || undefined,
-        arrival_photo_url: row.arrival_photo_url || undefined,
-        arrivalPhotoUrl: row.arrival_photo_url || undefined,
+        arrival_photo_url: extractDriverPhotoUrl(row) || row.arrival_photo_url || undefined,
+        arrivalPhotoUrl: extractDriverPhotoUrl(row) || row.arrival_photo_url || undefined,
         arrival_gps: row.arrival_gps || undefined,
         arrivalGps: row.arrival_gps || undefined,
         arrived_at: row.arrived_at || undefined,
