@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { revalidatePath, revalidateTag } from 'next/cache';
 import { createClient } from '@supabase/supabase-js';
+import { sendDeliveryProofToN8n } from '@/lib/deliveryWebhook';
 
 const ARRIVED_STATUS = 'وصل المستودع';
 const BUCKET_NAME = 'delivery-proofs';
@@ -412,36 +413,18 @@ export async function POST(req: Request) {
     const arrivedAtFormatted = formatEnglishTimestamp(arrivedAtIso);
     const mapsUrl = cleanGps ? `https://maps.google.com/?q=${cleanGps}` : 'غير متاح';
 
-    // 5) Trigger n8n delivery webhook if N8N_DELIVERY_WEBHOOK_URL is configured
-    let webhookSent = false;
-    const n8nWebhookUrl = (process.env.N8N_DELIVERY_WEBHOOK_URL || '').trim();
-    if (n8nWebhookUrl) {
-      try {
-        const webhookPayload = {
-          po_number: poNumbers.join(' / ') || token,
-          supplier_name: supplierName,
-          items_summary: itemsSummary,
-          arrival_photo_url: publicUrl,
-          arrival_gps: cleanGps || '',
-          maps_url: mapsUrl,
-          arrived_at: arrivedAtIso,
-          arrived_at_formatted: arrivedAtFormatted,
-        };
-        const whRes = await fetch(n8nWebhookUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(webhookPayload),
-        });
-        webhookSent = whRes.ok;
-        if (!whRes.ok) {
-          const whErr = await whRes.text().catch(() => '');
-          console.warn('[delivery/confirm] n8n webhook non-OK:', whRes.status, whErr);
-        }
-      } catch (whErr) {
-        console.warn('[delivery/confirm] n8n webhook error:', whErr);
-        webhookSent = false;
-      }
-    }
+    // 5) Trigger n8n delivery proof production webhook (awaited so container does not drop it)
+    const webhookRes = await sendDeliveryProofToN8n({
+      po_number: poNumbers.join(' / ') || token,
+      supplier_name: supplierName,
+      arrived_at: arrivedAtIso,
+      gps_location: cleanGps || '',
+      google_maps_url: mapsUrl,
+      photo_url: publicUrl,
+      items_summary: itemsSummary,
+      arrived_at_formatted: arrivedAtFormatted,
+    });
+    const webhookSent = webhookRes.ok;
 
     let emailSent = false;
     try {

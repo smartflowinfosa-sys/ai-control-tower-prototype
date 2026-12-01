@@ -444,6 +444,49 @@ export default function SuppliersClient({
       });
     }, 120);
   };
+
+  const handleResendArrivalWebhook = async (po: PurchaseOrder) => {
+    if (isResendingArrivalWebhook) return;
+    const arrivalPhoto = po.arrival_photo_url || po.arrivalPhotoUrl || '';
+    const arrivalTime = po.arrived_at || po.arrivedAt || new Date().toISOString();
+    const arrivalGps = po.arrival_gps || po.arrivalGps || '';
+    const googleMapsUrl = arrivalGps
+      ? `https://maps.google.com/?q=${arrivalGps}`
+      : 'غير متاح';
+    const itemsSummary =
+      Array.isArray(po.items) && po.items.length > 0
+        ? po.items.map((it) => `${it.itemName} (${it.quantity})`).join('، ')
+        : `${po.itemName} (${po.quantity})`;
+
+    setIsResendingArrivalWebhook(true);
+    try {
+      const res = await fetch('/api/delivery/notify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          po_number: po.id,
+          supplier_name: po.supplierName || 'المورد المعتمد',
+          arrived_at: arrivalTime,
+          gps_location: arrivalGps,
+          google_maps_url: googleMapsUrl,
+          photo_url: arrivalPhoto,
+          items_summary: itemsSummary,
+          arrived_at_formatted: formatArrivalTimestampEnglish(arrivalTime),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'تعذر إرسال إشعار الوصول إلى n8n');
+      }
+      setToastMessage(`تم إرسال إشعار وصول الشحنة (${po.id}) إلى n8n والإيميل بنجاح`);
+      setTimeout(() => setToastMessage(null), 4000);
+    } catch (err: unknown) {
+      setErrorToast(err instanceof Error ? err.message : 'تعذر إعادة إرسال إشعار الوصول');
+      setTimeout(() => setErrorToast(null), 4000);
+    } finally {
+      setIsResendingArrivalWebhook(false);
+    }
+  };
   const [isCompletingPO, setIsCompletingPO] = useState<boolean>(false);
 
   // PO Partial Quantity & Payment Scheduling State
@@ -476,6 +519,7 @@ export default function SuppliersClient({
   const [poInvoiceUrlDraft, setPoInvoiceUrlDraft] = useState<string>('');
   const [isUploadingPOInvoice, setIsUploadingPOInvoice] = useState<boolean>(false);
   const [isSavingPOInvoice, setIsSavingPOInvoice] = useState<boolean>(false);
+  const [isResendingArrivalWebhook, setIsResendingArrivalWebhook] = useState<boolean>(false);
 
   // Standalone / Supplier Profile Scheduled Payment Form State
   const [isAddingSupplierPayment, setIsAddingSupplierPayment] = useState<boolean>(false);
@@ -5907,6 +5951,20 @@ export default function SuppliersClient({
                                   <ExternalLink className="w-3 h-3" />
                                 </a>
                               )}
+
+                              <button
+                                type="button"
+                                disabled={isResendingArrivalWebhook}
+                                onClick={() => void handleResendArrivalWebhook(selectedPO)}
+                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-100 text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {isResendingArrivalWebhook ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-200" />
+                                ) : (
+                                  <Mail className="w-3.5 h-3.5 text-sky-200" />
+                                )}
+                                <span>إعادة إرسال إشعار الوصول للإيميل</span>
+                              </button>
                             </div>
                           </div>
                         </div>
