@@ -1,5 +1,30 @@
 import type { Session } from 'next-auth';
 
+export const CLOSED_PO_STATUSES = new Set([
+  'تم الاستلام',
+  'تم الاستلام بنجاح',
+  'مكتمل',
+  'مستلم',
+  'ملغي',
+  'received',
+  'delivered',
+  'completed',
+  'archived',
+  'cancelled',
+]);
+
+/**
+ * Returns true if a purchase order row is archived or in any closed/completed status.
+ */
+export function isClosedOrArchivedPO(
+  status: string | null | undefined,
+  isArchived?: boolean | null
+): boolean {
+  if (isArchived === true) return true;
+  const normalized = String(status || '').trim().toLowerCase();
+  return CLOSED_PO_STATUSES.has(normalized);
+}
+
 export interface AuthenticatedPOUser {
   id: string;
   username: string;

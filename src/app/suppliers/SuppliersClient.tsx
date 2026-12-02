@@ -48,7 +48,7 @@ import {
   checkAndTriggerDuePaymentReminders,
   updateSupplierManualOverrides
 } from '@/lib/supabaseService';
-import { getAuthenticatedPOUser, formatPOCreatorDisplay } from '@/lib/poAuth';
+import { getAuthenticatedPOUser, formatPOCreatorDisplay, isClosedOrArchivedPO } from '@/lib/poAuth';
 import { useSession } from 'next-auth/react';
 import { compareItemCodes, CARTON_SIZES } from '@/constants/inventoryCodes';
 import {
@@ -2485,25 +2485,18 @@ export default function SuppliersClient({
     ? [...currentQuotes].sort((a, b) => b.aiRecommendationScore - a.aiRecommendationScore)[0]
     : null;
 
-  // BUG 1 FIX: Filter out received orders and strictly deduplicate by ID
-  // Guarantees no duplicate React keys and that displayedActivePOs reflects the single true state from Supabase
+  // BUG 1 FIX: Filter out closed/received/archived orders and strictly deduplicate by po_number
+  // Guarantees no duplicate React keys and matches Dashboard active PO count
   const activePOs = useMemo(() => {
     const seen = new Set<string>();
     return purchaseOrders.filter(po => {
-      if (!po || !po.id) return false;
-      const status = (po.status || '').trim();
-      const lower = status.toLowerCase();
-      const isNotReceived = (
-        status !== 'تم الاستلام' &&
-        status !== 'تم الاستلام بنجاح' &&
-        status !== 'مكتمل' &&
-        lower !== 'completed' &&
-        lower !== 'received' &&
-        lower !== 'delivered'
-      );
-      if (!isNotReceived) return false;
-      if (seen.has(po.id)) return false;
-      seen.add(po.id);
+      if (!po) return false;
+      const poKey = String((po as { po_number?: string }).po_number || po.id || '').trim();
+      if (!poKey) return false;
+      const isArchived = (po as { is_archived?: boolean | null }).is_archived === true;
+      if (isClosedOrArchivedPO(po.status, isArchived)) return false;
+      if (seen.has(poKey)) return false;
+      seen.add(poKey);
       return true;
     });
   }, [purchaseOrders]);
@@ -3415,30 +3408,14 @@ export default function SuppliersClient({
 
         const supplierActivePOs = purchaseOrders.filter(po => {
           if (!matchesThisSupplier(po)) return false;
-          const status = (po.status || '').trim().toLowerCase();
-          const orig = (po.status || '').trim();
-          const isReceived =
-            orig === 'تم الاستلام' ||
-            orig === 'تم الاستلام بنجاح' ||
-            orig === 'مكتمل' ||
-            status === 'completed' ||
-            status === 'received' ||
-            status === 'delivered';
-          return !isReceived;
+          const isArchived = (po as { is_archived?: boolean | null }).is_archived === true;
+          return !isClosedOrArchivedPO(po.status, isArchived);
         });
 
         const archivedPOs = purchaseOrders.filter(po => {
           if (!matchesThisSupplier(po)) return false;
-          const status = (po.status || '').trim().toLowerCase();
-          const orig = (po.status || '').trim();
-          const isReceived =
-            orig === 'تم الاستلام' ||
-            orig === 'تم الاستلام بنجاح' ||
-            orig === 'مكتمل' ||
-            status === 'completed' ||
-            status === 'received' ||
-            status === 'delivered';
-          return isReceived;
+          const isArchived = (po as { is_archived?: boolean | null }).is_archived === true;
+          return isClosedOrArchivedPO(po.status, isArchived);
         });
 
         // Calculate 4 Live Financial & Logistics KPIs for this Supplier

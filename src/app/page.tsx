@@ -4,6 +4,7 @@ import { getServerSession } from "next-auth";
 import { authOptions } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
+import { isClosedOrArchivedPO } from "@/lib/poAuth";
 import DashboardClientView, {
   type DashboardLiveKpis,
   type DashboardInventoryRow,
@@ -156,19 +157,15 @@ async function fetchDashboardData(): Promise<{
     return currentStock <= reorderLevel;
   }).length;
 
-  // Card 2: طلبات الموردين النشطة
+  // Card 2: طلبات الموردين النشطة (deduplicated by po_number, excluding closed/archived statuses)
   const activePoKeys = new Set<string>();
-  for (const [idx, row] of poRows.entries()) {
-    const rawStatus = String(row.status || "").trim();
-    const lowerStatus = rawStatus.toLowerCase();
-    const isReceived =
-      rawStatus === "تم الاستلام" ||
-      rawStatus === "تم الاستلام بنجاح" ||
-      lowerStatus === "received" ||
-      lowerStatus === "delivered";
-    if (!isReceived) {
-      const poKey = String(row.po_number || row.id || `row-${idx}`).trim();
-      activePoKeys.add(poKey);
+  for (const row of poRows) {
+    if (isClosedOrArchivedPO(row.status as string | null | undefined, row.is_archived as boolean | null | undefined)) {
+      continue;
+    }
+    const poNum = String(row.po_number || "").trim();
+    if (poNum) {
+      activePoKeys.add(poNum);
     }
   }
   const activePOCount = activePoKeys.size;

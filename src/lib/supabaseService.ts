@@ -1136,6 +1136,7 @@ export async function fetchPurchaseOrders(): Promise<SupabasePurchaseOrder[]> {
         arrivalGps: row.arrival_gps || undefined,
         arrived_at: row.arrived_at || undefined,
         arrivedAt: row.arrived_at || undefined,
+        ...(typeof row.is_archived === 'boolean' ? { is_archived: row.is_archived } : {}),
       });
     } else {
       existing.quantity += qty;
