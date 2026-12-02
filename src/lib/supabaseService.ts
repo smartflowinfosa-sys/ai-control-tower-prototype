@@ -1625,7 +1625,7 @@ export interface SupabasePOPayment {
   title: string;
   amount: number;
   due_date: string | null;
-  status: 'scheduled' | 'paid' | 'مدفوعة' | 'مجدولة';
+  status: 'scheduled' | 'pending' | 'paid' | 'مدفوعة' | 'مجدولة';
   paid_at?: string | null;
   receipt_url?: string | null;
   reminder_ticket_created: boolean;
@@ -1669,13 +1669,14 @@ export async function createPOPayment(input: {
   title: string;
   amount: number;
   due_date?: string | null;
-  status?: 'scheduled' | 'paid';
+  status?: 'scheduled' | 'pending' | 'paid';
   paid_at?: string | null;
   receipt_url?: string | null;
   notes?: string;
   reference_type?: 'opening_balance' | 'direct_claim' | 'po' | string | null;
   payment_method?: string | null;
   attachment_url?: string | null;
+  skipAutoReconcile?: boolean;
 }): Promise<SupabasePOPayment> {
   const res = await fetch('/api/po-payments', {
     method: 'POST',
@@ -1701,7 +1702,7 @@ export async function updatePOPayment(
     title: string;
     amount: number;
     due_date: string | null;
-    status: 'scheduled' | 'paid';
+    status: 'scheduled' | 'pending' | 'paid';
     paid_at: string | null;
     receipt_url: string | null;
     reminder_ticket_created: boolean;

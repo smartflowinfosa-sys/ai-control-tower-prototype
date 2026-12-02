@@ -36,51 +36,52 @@ export async function GET(req: Request) {
     const supplierId = (searchParams.get('supplier_id') || '').trim();
 
     const supabaseAdmin = getSupabaseAdmin();
-    let query = supabaseAdmin
+    let plainQuery = supabaseAdmin
       .from('po_payments')
-      .select(`
-        *,
-        suppliers (
-          id,
-          name_ar,
-          name_en
-        )
-      `)
+      .select('*')
       .order('due_date', { ascending: true });
 
     if (poNumber) {
-      query = query.eq('po_number', poNumber);
+      plainQuery = plainQuery.eq('po_number', poNumber);
     }
     if (supplierId) {
-      query = query.eq('supplier_id', supplierId);
+      plainQuery = plainQuery.eq('supplier_id', supplierId);
     }
 
-    let { data, error } = await query;
-
-    // Fallback without join if foreign key relationship is not cached yet
-    if (error && !isMissingTableOrColumn(error)) {
-      let plainQuery = supabaseAdmin
-        .from('po_payments')
-        .select('*')
-        .order('due_date', { ascending: true });
-      if (poNumber) plainQuery = plainQuery.eq('po_number', poNumber);
-      if (supplierId) plainQuery = plainQuery.eq('supplier_id', supplierId);
-      const fallback = await plainQuery;
-      data = fallback.data;
-      error = fallback.error;
-    }
+    const { data, error } = await plainQuery;
 
     if (error) {
       if (isMissingTableOrColumn(error)) {
         return NextResponse.json({ payments: [], schema_migration_pending: true });
       }
+      console.error('[GET /api/po-payments] Supabase error:', error);
       return NextResponse.json(
         { error: `تعذر جلب جدول الدفعات: ${error.message}` },
         { status: 500 }
       );
     }
 
-    return NextResponse.json({ payments: data || [] });
+    const rows = data || [];
+    const supIds = Array.from(
+      new Set(rows.map((r: any) => String(r.supplier_id || '').trim()).filter(Boolean))
+    );
+    const supMap = new Map<string, { id: string; name_ar?: string; name_en?: string }>();
+    if (supIds.length > 0) {
+      const { data: sups } = await supabaseAdmin
+        .from('suppliers')
+        .select('id, name_ar, name_en')
+        .in('id', supIds);
+      for (const s of (sups || []) as Array<{ id: string; name_ar?: string; name_en?: string }>) {
+        if (s.id) supMap.set(String(s.id), s);
+      }
+    }
+
+    const enriched = rows.map((r: any) => ({
+      ...r,
+      suppliers: r.supplier_id ? supMap.get(String(r.supplier_id)) || null : null,
+    }));
+
+    return NextResponse.json({ payments: enriched });
   } catch (error: unknown) {
     console.error('[GET /api/po-payments] Error:', error);
     const message = error instanceof Error ? error.message : 'تعذر جلب جدول المدفوعات';
@@ -364,6 +365,78 @@ export async function POST(req: Request) {
       );
     }
 
+    // Auto-reconcile open installments when a completed ('paid') payment/transfer is logged for a PO
+    const skipAutoReconcile = Boolean(body?.skipAutoReconcile);
+    const isRealPO =
+      Boolean(po_number) &&
+      !['دفعة عامة', 'بدون أمر شراء', 'GENERAL', 'رصيد افتتاحي'].includes(String(po_number));
+    const reconciledUpdates: Array<Record<string, unknown>> = [];
+
+    if (status === 'paid' && isRealPO && !skipAutoReconcile) {
+      const { data: openRows, error: openErr } = await supabaseAdmin
+        .from('po_payments')
+        .select('*')
+        .eq('po_number', po_number)
+        .neq('status', 'paid')
+        .neq('status', 'مدفوعة')
+        .order('due_date', { ascending: true });
+
+      if (openErr) {
+        console.error('[POST /api/po-payments] Auto-reconcile lookup error:', openErr);
+      } else if (Array.isArray(openRows) && openRows.length > 0) {
+        // Prioritize rows explicitly labeled as remaining balance (`دفعة المتبقي`)
+        const sortedOpen = [...openRows].sort((a: any, b: any) => {
+          const aIsRem = String(a.title || '').includes('المتبقي') ? 0 : 1;
+          const bIsRem = String(b.title || '').includes('المتبقي') ? 0 : 1;
+          if (aIsRem !== bIsRem) return aIsRem - bIsRem;
+          if (!a.due_date && !b.due_date) return 0;
+          if (!a.due_date) return 1;
+          if (!b.due_date) return -1;
+          return String(a.due_date).localeCompare(String(b.due_date));
+        });
+
+        let remainingToDeduct = Number(amount.toFixed(2));
+        const paidAtNow = baseInsertPayload.paid_at || new Date().toISOString();
+
+        for (const row of sortedOpen as Array<any>) {
+          if (remainingToDeduct <= 0.005) break;
+          const currentAmt = Math.max(0, Number(row.amount) || 0);
+          if (currentAmt <= 0) continue;
+
+          const deduct = Math.min(currentAmt, remainingToDeduct);
+          const nextAmt = Math.max(0, Number((currentAmt - deduct).toFixed(2)));
+          remainingToDeduct = Math.max(0, Number((remainingToDeduct - deduct).toFixed(2)));
+
+          const rowPatch: Record<string, unknown> =
+            nextAmt <= 0.005
+              ? {
+                  amount: 0,
+                  status: 'paid',
+                  paid_at: paidAtNow,
+                  notes: row.notes
+                    ? `${row.notes} — تمت التسوية تلقائياً`
+                    : 'تمت التسوية تلقائياً عند توثيق سداد',
+                }
+              : {
+                  amount: nextAmt,
+                };
+
+          const { data: updatedOpen, error: updErr } = await supabaseAdmin
+            .from('po_payments')
+            .update(rowPatch)
+            .eq('id', row.id)
+            .select('*')
+            .maybeSingle();
+
+          if (updErr) {
+            console.error('[POST /api/po-payments] Auto-reconcile update error:', updErr);
+          } else if (updatedOpen) {
+            reconciledUpdates.push(updatedOpen);
+          }
+        }
+      }
+    }
+
     return NextResponse.json({
       success: true,
       payment: {
@@ -372,6 +445,7 @@ export async function POST(req: Request) {
         payment_method: data?.payment_method ?? payment_method,
         attachment_url: data?.attachment_url ?? attachment_url,
       },
+      reconciledUpdates,
     });
   } catch (error: unknown) {
     console.error('[POST /api/po-payments] Error:', error);
@@ -396,9 +470,7 @@ export async function PATCH(req: Request) {
       return NextResponse.json({ error: 'معرف الدفعة مطلوب للتحديث' }, { status: 400 });
     }
 
-    const updatePayload: Record<string, unknown> = {
-      updated_at: new Date().toISOString(),
-    };
+    const updatePayload: Record<string, unknown> = {};
 
     if (body.title !== undefined && typeof body.title === 'string' && body.title.trim()) {
       updatePayload.title = body.title.trim();
@@ -412,7 +484,10 @@ export async function PATCH(req: Request) {
           ? body.due_date.trim()
           : null;
     }
-    if (body.status !== undefined && (body.status === 'scheduled' || body.status === 'paid')) {
+    if (
+      body.status !== undefined &&
+      (body.status === 'scheduled' || body.status === 'pending' || body.status === 'paid')
+    ) {
       updatePayload.status = body.status;
       if (body.status === 'paid') {
         updatePayload.paid_at = body.paid_at || new Date().toISOString();
@@ -452,7 +527,7 @@ export async function PATCH(req: Request) {
     const supabaseAdmin = getSupabaseAdmin();
     let { data, error } = await supabaseAdmin
       .from('po_payments')
-      .update({ ...updatePayload, ...optionalFields })
+      .update({ ...updatePayload, ...optionalFields, updated_at: new Date().toISOString() })
       .eq('id', id)
       .select('*')
       .maybeSingle();
@@ -467,6 +542,8 @@ export async function PATCH(req: Request) {
       if (!retry.error) {
         data = retry.data ? { ...retry.data, ...optionalFields } : null;
         error = null;
+      } else {
+        error = retry.error;
       }
     }
 
