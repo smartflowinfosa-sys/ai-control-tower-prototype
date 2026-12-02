@@ -1,18 +1,40 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
+import React from 'react';
 import Link from 'next/link';
 import dynamic from 'next/dynamic';
 import {
   AlertTriangle,
   Truck,
-  ChefHat,
-  ArrowUpRight,
+  CreditCard,
+  PackageMinus,
   Sparkles,
   Layers,
   ChevronRight
 } from 'lucide-react';
 import { useLanguage } from '@/components/common/LanguageContext';
+
+export interface DashboardLiveKpis {
+  shortageCount: number;
+  activePOCount: number;
+  openPaymentsTotal: number;
+  lastDayConsumptionUnits: number;
+  lastDayConsumptionDate: string | null;
+}
+
+export interface DashboardInventoryRow {
+  item_code: string;
+  item_name_ar: string;
+  item_name_en?: string;
+  current_stock: number;
+  reorder_level: number | null;
+}
+
+export interface DashboardConsumptionRow {
+  item_code: string;
+  target_date: string;
+  quantity_consumed: number;
+}
 
 const ControlTowerCharts = dynamic(
   () => import('@/components/dashboard/ControlTowerCharts'),
@@ -36,89 +58,32 @@ const AIAutonomyControl = dynamic(
     ),
   }
 );
-import { initialInventoryItems, getSessionPurchaseOrders } from '@/lib/mockInventoryData';
-import { fetchInventoryItems, fetchPurchaseOrders } from '@/lib/supabaseService';
-import {
-  TOTAL_PRODUCTION_TARGET,
-  initialKdsBatches,
-  getKdsBatches,
-  calculateKdsCompletion,
-} from '@/lib/kdsProductionStore';
 
 const toEnglishDigits = (val: string | number): string => {
   if (val === null || val === undefined) return '';
   return String(val).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString());
 };
 
-export default function DashboardClientView() {
-  const { lang, t } = useLanguage();
+export default function DashboardClientView({
+  initialKpis,
+  inventoryItems = [],
+  consumptionHistory = [],
+}: {
+  initialKpis?: DashboardLiveKpis;
+  inventoryItems?: DashboardInventoryRow[];
+  consumptionHistory?: DashboardConsumptionRow[];
+}) {
+  const { lang } = useLanguage();
 
-  // Dynamic counts state
-  const [criticalCount, setCriticalCount] = useState<number>(() => {
-    return initialInventoryItems.filter(item => {
-      const min = item.minThreshold ?? item.min_stock_level ?? 1000;
-      return item.currentStock <= min;
-    }).length || 2;
-  });
+  const kpis: DashboardLiveKpis = initialKpis ?? {
+    shortageCount: 0,
+    activePOCount: 0,
+    openPaymentsTotal: 0,
+    lastDayConsumptionUnits: 0,
+    lastDayConsumptionDate: null,
+  };
 
-  const [activePOCount, setActivePOCount] = useState<number>(() => {
-    return getSessionPurchaseOrders().filter(po => {
-      const st = (po.status || '').toLowerCase();
-      return st !== 'received' && st !== 'تم الاستلام' && st !== 'delivered';
-    }).length || 3;
-  });
-
-  // Dynamically reactive to KDS Kanban board state (initialized deterministically with initialKdsBatches for SSR/CSR hydration parity)
-  const [kdsStats, setKdsStats] = useState(() => {
-    return calculateKdsCompletion(initialKdsBatches, TOTAL_PRODUCTION_TARGET);
-  });
-
-  useEffect(() => {
-    const handleKdsUpdate = (e: any) => {
-      if (e?.detail) {
-        setKdsStats({
-          readyUnits: e.detail.readyUnits,
-          totalTarget: e.detail.totalTarget,
-          completionRate: e.detail.completionRate,
-        });
-      } else {
-        setKdsStats(calculateKdsCompletion(getKdsBatches(), TOTAL_PRODUCTION_TARGET));
-      }
-    };
-
-    setKdsStats(calculateKdsCompletion(getKdsBatches(), TOTAL_PRODUCTION_TARGET));
-
-    window.addEventListener('kds_batches_updated', handleKdsUpdate);
-    window.addEventListener('storage', handleKdsUpdate);
-    return () => {
-      window.removeEventListener('kds_batches_updated', handleKdsUpdate);
-      window.removeEventListener('storage', handleKdsUpdate);
-    };
-  }, []);
-
-  // Fetch real-time count updates from Supabase if connected
-  useEffect(() => {
-    fetchInventoryItems()
-      .then(items => {
-        if (items && items.length > 0) {
-          const crit = items.filter(i => (Number(i.current_stock) || 0) <= (Number(i.min_stock_level) || 0)).length;
-          setCriticalCount(crit);
-        }
-      })
-      .catch(console.warn);
-
-    fetchPurchaseOrders()
-      .then(pos => {
-        if (pos && pos.length > 0) {
-          const act = pos.filter(po => {
-            const st = (po.status || '').toLowerCase();
-            return st !== 'received' && st !== 'تم الاستلام' && st !== 'delivered';
-          }).length;
-          setActivePOCount(act);
-        }
-      })
-      .catch(console.warn);
-  }, []);
+  const hasShortage = kpis.shortageCount > 0;
 
   return (
     <div className="page-shell w-full mx-auto space-y-8 font-sans">
@@ -136,77 +101,81 @@ export default function DashboardClientView() {
             </div>
           </div>
         </div>
-
-        {/* Quick KDS Link */}
-        <div className="flex items-center gap-3">
-          <Link
-            href="/production"
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/20 border border-white/25 text-white text-xs font-bold transition-all shadow-sm cursor-pointer group"
-          >
-            <ChefHat className="w-4 h-4 text-teal-300 group-hover:rotate-12 transition-transform" />
-            <span>{lang === 'en' ? 'Open Kitchen KDS' : 'شاشة الإنتاج المجمع'}</span>
-            <ArrowUpRight className="w-3.5 h-3.5 text-white/70" />
-          </Link>
-        </div>
       </header>
 
-      {/* 2. Three Operational Metric Glassmorphism Cards */}
-      <section className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        {/* Card 1: نواقص حرجة (Critical Inventory) */}
+      {/* 2. Four Live Operational KPI Glassmorphism Cards */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+        {/* Card 1: نواقص المخزون */}
         <Link
           href="/inventory"
-          className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] hover:bg-white/[0.09] hover:border-rose-400/50 rounded-2xl p-6 transition-all duration-200 flex flex-col justify-between group cursor-pointer"
+          className={`bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] hover:bg-white/[0.09] ${
+            hasShortage ? 'hover:border-red-400/45' : 'hover:border-emerald-400/45'
+          } rounded-2xl p-6 transition-all duration-200 flex flex-col justify-between group cursor-pointer`}
         >
-          <div className="flex items-start justify-between">
+          <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <span className="text-xs font-bold text-white/75">
-                {lang === 'en' ? 'Critical Inventory' : 'نواقص حرجة'}
+                {lang === 'en' ? 'Inventory Shortages' : 'نواقص المخزون'}
               </span>
               <div className="flex items-baseline gap-2">
                 <span className="text-3xl sm:text-4xl font-extrabold text-white font-mono" dir="ltr" lang="en">
-                  {toEnglishDigits(criticalCount)}
+                  {toEnglishDigits(kpis.shortageCount)}
                 </span>
                 <span className="text-xs font-medium text-white/60">
                   {lang === 'en' ? 'items' : 'أصناف'}
                 </span>
               </div>
             </div>
-            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-400/30 text-rose-300 shadow-[0_0_15px_rgba(244,63,94,0.25)] group-hover:scale-105 transition-transform">
-              <AlertTriangle className="w-6 h-6 animate-pulse" />
+            <div
+              className={`p-3 rounded-xl border transition-transform group-hover:scale-105 ${
+                hasShortage
+                  ? 'bg-red-500/15 border-red-500/25 text-red-300'
+                  : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+              }`}
+            >
+              <AlertTriangle className={`w-6 h-6 ${hasShortage ? 'animate-pulse' : ''}`} />
             </div>
           </div>
 
           <div className="pt-4 border-t border-white/10 mt-4 flex items-center justify-between text-xs">
-            <span className="text-rose-300 font-semibold flex items-center gap-1.5">
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
-              {lang === 'en' ? 'Below reorder point' : 'وصلت لحد إعادة الطلب'}
+            <span
+              className={`font-semibold flex items-center gap-1.5 ${
+                hasShortage ? 'text-rose-300' : 'text-emerald-300'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  hasShortage ? 'bg-rose-400' : 'bg-emerald-400'
+                }`}
+              />
+              {lang === 'en' ? 'Reached reorder level' : 'وصلت لحد إعادة الطلب'}
             </span>
-            <span className="text-white/50 group-hover:text-white font-mono font-bold flex items-center">
+            <span className="text-white/55 group-hover:text-white font-mono font-bold flex items-center gap-0.5">
               {lang === 'en' ? 'Review' : 'معاينة'} <ChevronRight className="w-3.5 h-3.5" />
             </span>
           </div>
         </Link>
 
-        {/* Card 2: طلبات الموردين النشطة (Active POs) */}
+        {/* Card 2: طلبات الموردين النشطة */}
         <Link
           href="/suppliers"
           className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] hover:bg-white/[0.09] hover:border-emerald-400/50 rounded-2xl p-6 transition-all duration-200 flex flex-col justify-between group cursor-pointer"
         >
-          <div className="flex items-start justify-between">
+          <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
               <span className="text-xs font-bold text-white/75">
                 {lang === 'en' ? 'Active Purchase Orders' : 'طلبات الموردين النشطة'}
               </span>
               <div className="flex items-baseline gap-2">
                 <span className="text-3xl sm:text-4xl font-extrabold text-white font-mono" dir="ltr" lang="en">
-                  {toEnglishDigits(activePOCount)}
+                  {toEnglishDigits(kpis.activePOCount)}
                 </span>
                 <span className="text-xs font-medium text-white/60">
                   {lang === 'en' ? 'orders' : 'أوامر جارية'}
                 </span>
               </div>
             </div>
-            <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 shadow-[0_0_15px_rgba(16,185,129,0.25)] group-hover:scale-105 transition-transform">
+            <div className="p-3 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 group-hover:scale-105 transition-transform">
               <Truck className="w-6 h-6" />
             </div>
           </div>
@@ -214,96 +183,96 @@ export default function DashboardClientView() {
           <div className="pt-4 border-t border-white/10 mt-4 flex items-center justify-between text-xs">
             <span className="text-emerald-300 font-semibold flex items-center gap-1.5">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
-              {lang === 'en' ? 'Dispatched / In-Transit' : 'شحنات قيد التوريد والتوصيل'}
+              {lang === 'en' ? 'In Supply & Delivery' : 'شحنات قيد التوريد والتوصيل'}
             </span>
-            <span className="text-white/50 group-hover:text-white font-mono font-bold flex items-center">
+            <span className="text-white/55 group-hover:text-white font-mono font-bold flex items-center gap-0.5">
               {lang === 'en' ? 'Track' : 'تتبع'} <ChevronRight className="w-3.5 h-3.5" />
             </span>
           </div>
         </Link>
 
-        {/* Card 3: ملخص الإنتاج اليومي (Daily Production Summary - Consolidated) */}
+        {/* Card 3: مستحقات الموردين المفتوحة */}
         <Link
-          href="/production"
+          href="/suppliers"
+          className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] hover:bg-white/[0.09] hover:border-red-400/40 rounded-2xl p-6 transition-all duration-200 flex flex-col justify-between group cursor-pointer"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="space-y-1">
+              <span className="text-xs font-bold text-white/75">
+                {lang === 'en' ? 'Open Supplier Payables' : 'مستحقات الموردين المفتوحة'}
+              </span>
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-2xl sm:text-3xl font-extrabold text-white font-mono" dir="ltr" lang="en">
+                  {toEnglishDigits(kpis.openPaymentsTotal.toLocaleString('en-US'))}
+                </span>
+                <span className="text-xs font-medium text-white/60">
+                  {lang === 'en' ? 'SAR' : 'ر.س'}
+                </span>
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-red-500/15 border border-red-500/25 text-red-300 group-hover:scale-105 transition-transform">
+              <CreditCard className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-white/10 mt-4 flex items-center justify-between text-xs">
+            <span className="text-rose-200 font-semibold flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-400" />
+              {lang === 'en' ? 'Unpaid scheduled dues' : 'دفعات مجدولة غير مسددة'}
+            </span>
+            <span className="text-white/55 group-hover:text-white font-mono font-bold flex items-center gap-0.5">
+              {lang === 'en' ? 'View' : 'عرض'} <ChevronRight className="w-3.5 h-3.5" />
+            </span>
+          </div>
+        </Link>
+
+        {/* Card 4: استهلاك آخر يوم تشغيل */}
+        <Link
+          href="/inventory"
           className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] hover:bg-white/[0.09] hover:border-teal-400/50 rounded-2xl p-6 transition-all duration-200 flex flex-col justify-between group cursor-pointer"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-1.5">
-                <ChefHat className="w-3.5 h-3.5 text-teal-300" />
-                <span className="text-xs font-bold text-white/75">
-                  {lang === 'en' ? 'Daily Production Summary' : 'ملخص الإنتاج اليومي'}
-                </span>
-              </div>
+              <span className="text-xs font-bold text-white/75">
+                {lang === 'en' ? 'Last Operating Day Usage' : 'استهلاك آخر يوم تشغيل'}
+              </span>
               <div className="flex items-baseline gap-2">
                 <span className="text-3xl sm:text-4xl font-extrabold text-white font-mono" dir="ltr" lang="en">
-                  {toEnglishDigits(kdsStats.totalTarget || TOTAL_PRODUCTION_TARGET)}
+                  {toEnglishDigits(kpis.lastDayConsumptionUnits.toLocaleString('en-US'))}
                 </span>
                 <span className="text-xs font-medium text-white/60">
-                  {lang === 'en' ? 'target meals' : 'وجبة مستهدفة'}
+                  {lang === 'en' ? 'units' : 'وحدة'}
                 </span>
               </div>
+              {kpis.lastDayConsumptionDate && (
+                <div className="text-[11px] font-mono text-teal-200/85 pt-0.5" dir="ltr" lang="en">
+                  {toEnglishDigits(kpis.lastDayConsumptionDate)}
+                </div>
+              )}
             </div>
-
-            {/* Sleek Circular Progress Ring */}
-            <div className="relative flex items-center justify-center w-14 h-14 shrink-0 group-hover:scale-105 transition-transform">
-              <svg className="w-14 h-14 -rotate-90" viewBox="0 0 52 52">
-                <circle
-                  cx="26"
-                  cy="26"
-                  r="21"
-                  className="stroke-white/10"
-                  strokeWidth="4"
-                  fill="transparent"
-                />
-                <circle
-                  cx="26"
-                  cy="26"
-                  r="21"
-                  className="stroke-emerald-400 transition-all duration-700 ease-out"
-                  strokeWidth="4"
-                  strokeDasharray={131.95}
-                  strokeDashoffset={131.95 - (131.95 * Math.min(100, Math.max(0, kdsStats.completionRate))) / 100}
-                  strokeLinecap="round"
-                  fill="transparent"
-                  style={{
-                    filter: 'drop-shadow(0 0 6px rgba(52, 211, 153, 0.6))',
-                  }}
-                />
-              </svg>
-              <div className="absolute inset-0 flex items-center justify-center">
-                <span className="text-xs font-extrabold font-mono text-emerald-300 drop-shadow-sm" dir="ltr" lang="en">
-                  {toEnglishDigits(kdsStats.completionRate)}%
-                </span>
-              </div>
+            <div className="p-3 rounded-xl bg-teal-500/15 border border-teal-400/30 text-teal-300 group-hover:scale-105 transition-transform">
+              <PackageMinus className="w-6 h-6" />
             </div>
           </div>
 
-          {/* Minimalist Progress Bar & Live Status */}
-          <div className="pt-3 mt-3 border-t border-white/10 space-y-2">
-            <div className="w-full bg-white/10 rounded-full h-2 overflow-hidden p-0.5 border border-white/15">
-              <div
-                className="bg-gradient-to-r from-emerald-500 via-teal-400 to-cyan-300 h-full rounded-full transition-all duration-500 shadow-[0_0_10px_#10b981]"
-                style={{ width: `${Math.min(100, Math.max(0, kdsStats.completionRate))}%` }}
-              />
-            </div>
-            <div className="flex items-center justify-between text-xs text-white/70 font-medium">
-              <span className="text-white/80">
-                {lang === 'en'
-                  ? `${toEnglishDigits(kdsStats.readyUnits)} of ${toEnglishDigits(kdsStats.totalTarget || TOTAL_PRODUCTION_TARGET)} ready`
-                  : `تم إنجاز ${toEnglishDigits(kdsStats.readyUnits)} من ${toEnglishDigits(kdsStats.totalTarget || TOTAL_PRODUCTION_TARGET)} وجبة`}
-              </span>
-              <span className="text-white/50 group-hover:text-emerald-300 font-mono font-bold flex items-center gap-1 transition-colors">
-                {lang === 'en' ? 'KDS Board' : 'شاشة الإنتاج'} <ChevronRight className="w-3.5 h-3.5" />
-              </span>
-            </div>
+          <div className="pt-4 border-t border-white/10 mt-4 flex items-center justify-between text-xs">
+            <span className="text-teal-200 font-semibold flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-teal-400" />
+              {lang === 'en' ? 'Total deducted packaging' : 'إجمالي وحدات التغليف المخصومة'}
+            </span>
+            <span className="text-white/55 group-hover:text-white font-mono font-bold flex items-center gap-0.5">
+              {lang === 'en' ? 'Log' : 'السجل'} <ChevronRight className="w-3.5 h-3.5" />
+            </span>
           </div>
         </Link>
       </section>
 
       {/* 3. Recharts Visual Analytics Section */}
       <section className="space-y-3">
-        <ControlTowerCharts />
+        <ControlTowerCharts
+          inventoryItems={inventoryItems}
+          consumptionHistory={consumptionHistory}
+        />
       </section>
 
       {/* 4. AI Autonomy Control Section */}
