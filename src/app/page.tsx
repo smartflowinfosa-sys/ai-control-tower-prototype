@@ -28,17 +28,24 @@ function computeAllSuppliersRemainingBalance(
     return raw.toLowerCase() === "paid" || raw === "مدفوعة";
   };
 
-  const isUnlinkedPayment = (pay: Record<string, unknown>): boolean => {
+  const countsTowardOpeningObligations = (pay: Record<string, unknown>): boolean => {
     const poRef = String(pay.po_number || "").trim();
     const refType = String(pay.reference_type || "").trim();
-    return (
+    const titleStr = String(pay.title || "").trim();
+    if (refType === "paid_adjustment") return false;
+    const isUnlinked =
       !poRef ||
       poRef === "دفعة عامة" ||
       poRef === "بدون أمر شراء" ||
       poRef === "GENERAL" ||
       refType === "opening_balance" ||
-      refType === "direct_claim"
-    );
+      refType === "direct_claim";
+    if (!isUnlinked) return false;
+    // Paid transfers (without opening_balance tag) settle existing obligations rather than adding new debt
+    if (isPaidStatus(pay.status)) {
+      return refType === "opening_balance" || titleStr.includes("رصيد افتتاحي");
+    }
+    return true;
   };
 
   const matchedPoKeys = new Set<string>();
@@ -69,7 +76,7 @@ function computeAllSuppliersRemainingBalance(
 
     const poTotalValue = supplierPOs.reduce((sum, po) => sum + (Number(po.total_cost) || 0), 0);
     const unlinkedPaymentsValue = supplierPayments
-      .filter(isUnlinkedPayment)
+      .filter(countsTowardOpeningObligations)
       .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
     const totalTransactionsValue = Number((poTotalValue + unlinkedPaymentsValue).toFixed(2));
 

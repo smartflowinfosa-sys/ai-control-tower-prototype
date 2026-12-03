@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
@@ -365,31 +366,80 @@ export async function POST(req: Request) {
       );
     }
 
-    // Auto-reconcile open installments when a completed ('paid') payment/transfer is logged for a PO
+    // Auto-reconcile open installments whenever a completed ('paid') payment/transfer is logged:
+    // 1. Prioritize open due rows matching the same po_number (when po_number is a real PO).
+    // 2. If no exact PO match (or unlinked/direct payment), fall back to the supplier's oldest open due rows.
     const skipAutoReconcile = Boolean(body?.skipAutoReconcile);
     const isRealPO =
       Boolean(po_number) &&
       !['دفعة عامة', 'بدون أمر شراء', 'GENERAL', 'رصيد افتتاحي'].includes(String(po_number));
     const reconciledUpdates: Array<Record<string, unknown>> = [];
 
-    if (status === 'paid' && isRealPO && !skipAutoReconcile) {
-      const { data: openRows, error: openErr } = await supabaseAdmin
-        .from('po_payments')
-        .select('*')
-        .eq('po_number', po_number)
-        .neq('status', 'paid')
-        .neq('status', 'مدفوعة')
-        .order('due_date', { ascending: true });
+    if (status === 'paid' && (isRealPO || supplier_id) && !skipAutoReconcile) {
+      let candidateOpenRows: Array<any> = [];
 
-      if (openErr) {
-        console.error('[POST /api/po-payments] Auto-reconcile lookup error:', openErr);
-      } else if (Array.isArray(openRows) && openRows.length > 0) {
-        // Prioritize rows explicitly labeled as remaining balance (`دفعة المتبقي`)
-        const sortedOpen = [...openRows].sort((a: any, b: any) => {
+      if (isRealPO && po_number) {
+        const { data: exactOpenRows, error: exactErr } = await supabaseAdmin
+          .from('po_payments')
+          .select('*')
+          .eq('po_number', po_number)
+          .neq('status', 'paid')
+          .neq('status', 'مدفوعة')
+          .order('due_date', { ascending: true });
+
+        if (exactErr) {
+          console.error('[POST /api/po-payments] Auto-reconcile exact PO lookup error:', exactErr);
+        } else if (Array.isArray(exactOpenRows)) {
+          candidateOpenRows = exactOpenRows;
+        }
+      }
+
+      // Fallback to supplier's other open due rows (e.g. oldest open installment / opening balance)
+      if (supplier_id) {
+        const { data: supOpenRows, error: supOpenErr } = await supabaseAdmin
+          .from('po_payments')
+          .select('*')
+          .eq('supplier_id', supplier_id)
+          .neq('status', 'paid')
+          .neq('status', 'مدفوعة')
+          .order('due_date', { ascending: true });
+
+        if (supOpenErr) {
+          console.error('[POST /api/po-payments] Auto-reconcile supplier lookup error:', supOpenErr);
+        } else if (Array.isArray(supOpenRows)) {
+          const seenIds = new Set(candidateOpenRows.map((r) => String(r.id)));
+          const extraRows = supOpenRows
+            .filter((r: any) => !seenIds.has(String(r.id)))
+            .sort((a: any, b: any) => {
+              // Prefer matching reference_type, then oldest due_date / created_at
+              const aRefMatch = reference_type && a.reference_type === reference_type ? 0 : 1;
+              const bRefMatch = reference_type && b.reference_type === reference_type ? 0 : 1;
+              if (aRefMatch !== bRefMatch) return aRefMatch - bRefMatch;
+              if (!a.due_date && !b.due_date) {
+                return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+              }
+              if (!a.due_date) return 1;
+              if (!b.due_date) return -1;
+              return String(a.due_date).localeCompare(String(b.due_date));
+            });
+          candidateOpenRows = [...candidateOpenRows, ...extraRows];
+        }
+      }
+
+      if (candidateOpenRows.length > 0) {
+        // Order exact-PO rows first (prioritizing 'دفعة المتبقي'), preserving fallback order after them
+        const sortedOpen = [...candidateOpenRows].sort((a: any, b: any) => {
+          const aExactPo = isRealPO && String(a.po_number || '').trim() === po_number ? 0 : 1;
+          const bExactPo = isRealPO && String(b.po_number || '').trim() === po_number ? 0 : 1;
+          if (aExactPo !== bExactPo) return aExactPo - bExactPo;
+
           const aIsRem = String(a.title || '').includes('المتبقي') ? 0 : 1;
           const bIsRem = String(b.title || '').includes('المتبقي') ? 0 : 1;
           if (aIsRem !== bIsRem) return aIsRem - bIsRem;
-          if (!a.due_date && !b.due_date) return 0;
+
+          if (!a.due_date && !b.due_date) {
+            return String(a.created_at || '').localeCompare(String(b.created_at || ''));
+          }
           if (!a.due_date) return 1;
           if (!b.due_date) return -1;
           return String(a.due_date).localeCompare(String(b.due_date));
@@ -437,6 +487,8 @@ export async function POST(req: Request) {
       }
     }
 
+    revalidatePath('/');
+    revalidatePath('/suppliers');
     return NextResponse.json({
       success: true,
       payment: {
@@ -561,6 +613,8 @@ export async function PATCH(req: Request) {
       );
     }
 
+    revalidatePath('/');
+    revalidatePath('/suppliers');
     return NextResponse.json({ success: true, payment: data || { id, ...updatePayload } });
   } catch (error: unknown) {
     console.error('[PATCH /api/po-payments] Error:', error);
@@ -595,6 +649,8 @@ export async function DELETE(req: Request) {
       );
     }
 
+    revalidatePath('/');
+    revalidatePath('/suppliers');
     return NextResponse.json({ success: true, deletedId: id });
   } catch (error: unknown) {
     console.error('[DELETE /api/po-payments] Error:', error);

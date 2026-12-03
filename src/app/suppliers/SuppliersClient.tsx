@@ -621,7 +621,13 @@ export default function SuppliersClient({
   const [profileItemFilter, setProfileItemFilter] = useState<string>('ALL');
   const [storageNotice, setStorageNotice] = useState<string | null>(null);
 
-  // Editable Manual Balance & Remaining Units State (persisted to Supabase + localStorage fallback)
+  // Editable Manual Balance, Remaining Units, Total Dealings & Total Paid State (persisted to Supabase)
+  const [isEditingTotalDealings, setIsEditingTotalDealings] = useState<boolean>(false);
+  const [totalDealingsDraft, setTotalDealingsDraft] = useState<string>('');
+  const [isSavingTotalDealings, setIsSavingTotalDealings] = useState<boolean>(false);
+  const [isEditingTotalPaid, setIsEditingTotalPaid] = useState<boolean>(false);
+  const [totalPaidDraft, setTotalPaidDraft] = useState<string>('');
+  const [isSavingTotalPaid, setIsSavingTotalPaid] = useState<boolean>(false);
   const [isEditingManualBalance, setIsEditingManualBalance] = useState<boolean>(false);
   const [manualBalanceDraft, setManualBalanceDraft] = useState<string>('');
   const [isSavingManualBalance, setIsSavingManualBalance] = useState<boolean>(false);
@@ -717,6 +723,8 @@ export default function SuppliersClient({
     setIsAddingSupplierPayment(false);
     setEditingSupplierPaymentId(null);
     setSupPayNoDueDate(false);
+    setIsEditingTotalDealings(false);
+    setIsEditingTotalPaid(false);
     setIsEditingManualBalance(false);
     setIsEditingManualUnits(false);
     loadSupplierItems(sup.id);
@@ -973,9 +981,21 @@ export default function SuppliersClient({
             },
           ]);
         }
+
+        if (isPaidTransfer && selectedProfileSupplier) {
+          const curOverride =
+            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
+              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
+              : selectedProfileSupplier.manual_balance_due;
+          if (curOverride !== null && curOverride !== undefined) {
+            await persistSupplierManualOverride(selectedProfileSupplier.id, {
+              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanAmount).toFixed(2))),
+            });
+          }
+        }
         showToast(
           isPaidTransfer
-            ? 'تم توثيق الدفعة المسددة وتحديث الرصيد المتبقي على أمر الشراء بنجاح'
+            ? 'تم توثيق الدفعة المسددة وخصمها تلقائياً من الدفعات المفتوحة بنجاح'
             : 'تمت إضافة الدفعة المجدولة إلى سجل المورد بنجاح'
         );
       }
@@ -1249,6 +1269,18 @@ export default function SuppliersClient({
           ]);
         }
 
+        if (selectedProfileSupplier) {
+          const curOverride =
+            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
+              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
+              : selectedProfileSupplier.manual_balance_due;
+          if (curOverride !== null && curOverride !== undefined) {
+            await persistSupplierManualOverride(selectedProfileSupplier.id, {
+              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanPaidAmount).toFixed(2))),
+            });
+          }
+        }
+
         showToast(
           `تم تسجيل سداد جزئي بقيمة ${toEnglishDigits(cleanPaidAmount.toLocaleString('en-US'))} ر.س، والمتبقي (${toEnglishDigits(remainingBalance.toLocaleString('en-US'))} ر.س) مستمر في الدفعات المستحقة${sizeNotice}`
         );
@@ -1278,6 +1310,18 @@ export default function SuppliersClient({
                 : p
             )
           );
+        }
+
+        if (selectedProfileSupplier) {
+          const curOverride =
+            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
+              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
+              : selectedProfileSupplier.manual_balance_due;
+          if (curOverride !== null && curOverride !== undefined) {
+            await persistSupplierManualOverride(selectedProfileSupplier.id, {
+              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanPaidAmount).toFixed(2))),
+            });
+          }
         }
 
         showToast(
@@ -3463,7 +3507,7 @@ export default function SuppliersClient({
             (Boolean(pay.po_number) && supplierPoNumbers.has(String(pay.po_number)))
         );
 
-        // 1. إجمالي قيمة التعاملات = sum(PO total_cost) + sum(unlinked payments such as رصيد افتتاحي / بدون أمر شراء)
+        // 1. إجمالي قيمة التعاملات = sum(PO total_cost) + sum(opening balance due items)
         const poTotalValue = allSupplierPOs.reduce(
           (sum, po) => sum + (Number(po.totalCost) || 0),
           0
@@ -3471,14 +3515,21 @@ export default function SuppliersClient({
         const unlinkedPaymentsValue = supplierPayments
           .filter((pay) => {
             const poRef = String(pay.po_number || '').trim();
-            return (
+            const refType = String(pay.reference_type || '').trim();
+            const titleStr = String(pay.title || '').trim();
+            if (refType === 'paid_adjustment') return false;
+            const isUnlinked =
               !poRef ||
               poRef === 'دفعة عامة' ||
               poRef === 'بدون أمر شراء' ||
               poRef === 'GENERAL' ||
-              pay.reference_type === 'opening_balance' ||
-              pay.reference_type === 'direct_claim'
-            );
+              refType === 'opening_balance' ||
+              refType === 'direct_claim';
+            if (!isUnlinked) return false;
+            if (pay.status === 'paid' || pay.status === 'مدفوعة') {
+              return refType === 'opening_balance' || titleStr.includes('رصيد افتتاحي');
+            }
+            return true;
           })
           .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
         const totalTransactionsValue = Number((poTotalValue + unlinkedPaymentsValue).toFixed(2));
@@ -3629,34 +3680,325 @@ export default function SuppliersClient({
 
               {/* 1. Supplier Financial & Logistics Summary Bar (4 Live KPI Cards) */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
-                {/* KPI 1: إجمالي قيمة التعاملات */}
-                <div className="bg-white/[0.05] border border-white/20 rounded-2xl p-4 flex flex-col justify-between">
-                  <div className="flex items-center justify-between text-xs text-white/75 font-bold">
+                {/* KPI 1: إجمالي قيمة التعاملات (Editable inline) */}
+                <div className="bg-white/[0.05] border border-white/20 hover:border-white/35 rounded-2xl p-4 flex flex-col justify-between transition-all">
+                  <div className="flex items-center justify-between text-xs text-white/75 font-bold gap-2">
                     <span>إجمالي قيمة التعاملات</span>
-                    <Coins className="w-4 h-4 text-teal-300" />
+                    <div className="flex items-center gap-1.5">
+                      {!isEditingTotalDealings && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTotalDealingsDraft(String(totalTransactionsValue));
+                            setIsEditingTotalDealings(true);
+                          }}
+                          className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-white/85 transition-all cursor-pointer"
+                          title="تعديل إجمالي قيمة التعاملات"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <Coins className="w-4 h-4 text-teal-300" />
+                    </div>
                   </div>
-                  <div className="text-xl font-extrabold text-white font-mono mt-2" dir="ltr">
-                    {toEnglishDigits(totalTransactionsValue.toLocaleString('en-US'))}{' '}
-                    <span className="text-xs font-sans font-normal text-white/70">ر.س</span>
-                  </div>
-                  <div className="text-[11px] text-white/55 mt-1">
-                    إجمالي أوامر الشراء ({toEnglishDigits(allSupplierPOs.length)})
-                  </div>
+
+                  {isEditingTotalDealings ? (
+                    <div className="mt-2 space-y-2" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          lang="en"
+                          dir="ltr"
+                          value={totalDealingsDraft}
+                          onChange={(e) =>
+                            setTotalDealingsDraft(sanitizeEnglishNumericInput(e.target.value, true))
+                          }
+                          className="w-full bg-black/50 border border-white/30 rounded-xl px-2.5 py-1.5 text-sm font-mono font-bold text-white outline-none focus:border-teal-300"
+                          placeholder="0.00"
+                        />
+                        <span className="text-xs text-white/75 shrink-0">ر.س</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingTotalDealings(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white border border-white/20 cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingTotalDealings}
+                          onClick={async () => {
+                            const parsed = parseFloat(
+                              String(totalDealingsDraft)
+                                .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                                .trim()
+                            );
+                            if (isNaN(parsed) || parsed < 0) {
+                              showError('يرجى إدخال مبلغ صحيح لإجمالي قيمة التعاملات.');
+                              return;
+                            }
+                            const targetTotal = Number(parsed.toFixed(2));
+                            setIsSavingTotalDealings(true);
+                            try {
+                              const openOpeningRows = supplierPayments.filter(
+                                (pay) =>
+                                  pay.status !== 'paid' &&
+                                  pay.status !== 'مدفوعة' &&
+                                  (pay.reference_type === 'opening_balance' ||
+                                    String(pay.title || '').includes('رصيد افتتاحي'))
+                              );
+                              const currentOpenOpeningSum = openOpeningRows.reduce(
+                                (sum, p) => sum + (Number(p.amount) || 0),
+                                0
+                              );
+                              const nonOpeningDealingsSum = Number(
+                                (totalTransactionsValue - currentOpenOpeningSum).toFixed(2)
+                              );
+                              const targetOpenOpeningAmount = Number(
+                                (targetTotal - nonOpeningDealingsSum).toFixed(2)
+                              );
+
+                              if (targetOpenOpeningAmount >= 0) {
+                                if (openOpeningRows.length > 0) {
+                                  const primaryRow = openOpeningRows[0];
+                                  await updatePOPayment(
+                                    primaryRow.id,
+                                    targetOpenOpeningAmount <= 0.005
+                                      ? {
+                                          amount: 0,
+                                          status: 'paid',
+                                          paid_at: new Date().toISOString(),
+                                        }
+                                      : { amount: targetOpenOpeningAmount }
+                                  );
+                                  for (const extraRow of openOpeningRows.slice(1)) {
+                                    await updatePOPayment(extraRow.id, {
+                                      amount: 0,
+                                      status: 'paid',
+                                      paid_at: new Date().toISOString(),
+                                    });
+                                  }
+                                } else if (targetOpenOpeningAmount > 0.005) {
+                                  await createPOPayment({
+                                    supplier_id: currentSupplierId,
+                                    po_number: null,
+                                    reference_type: 'opening_balance',
+                                    title: 'رصيد افتتاحي / تسوية إجمالي التعاملات',
+                                    amount: targetOpenOpeningAmount,
+                                    due_date: null,
+                                    status: 'scheduled',
+                                    notes: 'تعديل إجمالي قيمة التعاملات للمورد',
+                                  });
+                                }
+                                await persistSupplierManualOverride(currentSupplierId, {
+                                  manual_balance_due: null,
+                                });
+                              } else {
+                                for (const row of openOpeningRows) {
+                                  await updatePOPayment(row.id, {
+                                    amount: 0,
+                                    status: 'paid',
+                                    paid_at: new Date().toISOString(),
+                                  });
+                                }
+                                const nextManualDue = Math.max(
+                                  0,
+                                  Number((targetTotal - totalPaidAmount).toFixed(2))
+                                );
+                                await persistSupplierManualOverride(currentSupplierId, {
+                                  manual_balance_due: nextManualDue,
+                                });
+                              }
+
+                              const refreshed = await fetchPOPayments().catch(() => []);
+                              if (Array.isArray(refreshed) && refreshed.length > 0) {
+                                setPoPayments(refreshed);
+                              }
+                              setIsEditingTotalDealings(false);
+                              showToast(
+                                `تم تحديث إجمالي قيمة التعاملات إلى ${toEnglishDigits(targetTotal.toLocaleString('en-US'))} ر.س بنجاح`
+                              );
+                            } catch (err: unknown) {
+                              showError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'تعذر تحديث إجمالي قيمة التعاملات.'
+                              );
+                            } finally {
+                              setIsSavingTotalDealings(false);
+                            }
+                          }}
+                          className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-extrabold text-white border border-emerald-400/50 cursor-pointer flex items-center gap-1"
+                        >
+                          {isSavingTotalDealings ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3" />
+                          )}
+                          <span>حفظ</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="text-xl font-extrabold text-white font-mono mt-2" dir="ltr">
+                        {toEnglishDigits(totalTransactionsValue.toLocaleString('en-US'))}{' '}
+                        <span className="text-xs font-sans font-normal text-white/70">ر.س</span>
+                      </div>
+                      <div className="text-[11px] text-white/55 mt-1">
+                        إجمالي أوامر الشراء ({toEnglishDigits(allSupplierPOs.length)})
+                      </div>
+                    </>
+                  )}
                 </div>
 
-                {/* KPI 2: إجمالي المدفوع */}
-                <div className="bg-emerald-500/10 border border-emerald-400/30 rounded-2xl p-4 flex flex-col justify-between">
-                  <div className="flex items-center justify-between text-xs text-emerald-200 font-bold">
+                {/* KPI 2: إجمالي المدفوع (Editable inline) */}
+                <div className="bg-emerald-500/10 border border-emerald-400/30 hover:border-emerald-300/50 rounded-2xl p-4 flex flex-col justify-between transition-all">
+                  <div className="flex items-center justify-between text-xs text-emerald-200 font-bold gap-2">
                     <span>إجمالي المدفوع</span>
-                    <CheckCircle2 className="w-4 h-4 text-emerald-300" />
+                    <div className="flex items-center gap-1.5">
+                      {!isEditingTotalPaid && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setTotalPaidDraft(String(totalPaidAmount));
+                            setIsEditingTotalPaid(true);
+                          }}
+                          className="p-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/35 text-emerald-200 transition-all cursor-pointer"
+                          title="تعديل إجمالي المدفوع"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <CheckCircle2 className="w-4 h-4 text-emerald-300" />
+                    </div>
                   </div>
-                  <div className="text-xl font-extrabold text-emerald-300 font-mono mt-2" dir="ltr">
-                    {toEnglishDigits(totalPaidAmount.toLocaleString('en-US'))}{' '}
-                    <span className="text-xs font-sans font-normal text-emerald-200/80">ر.س</span>
-                  </div>
-                  <div className="text-[11px] text-emerald-200/70 mt-1">
-                    الدفعات المسددة والموثقة بإيصال
-                  </div>
+
+                  {isEditingTotalPaid ? (
+                    <div className="mt-2 space-y-2" onClick={(e) => e.stopPropagation()}>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          lang="en"
+                          dir="ltr"
+                          value={totalPaidDraft}
+                          onChange={(e) =>
+                            setTotalPaidDraft(sanitizeEnglishNumericInput(e.target.value, true))
+                          }
+                          className="w-full bg-black/50 border border-emerald-400/45 rounded-xl px-2.5 py-1.5 text-sm font-mono font-bold text-white outline-none focus:border-emerald-300"
+                          placeholder="0.00"
+                        />
+                        <span className="text-xs text-emerald-200 shrink-0">ر.س</span>
+                      </div>
+                      <div className="flex items-center gap-1.5 justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setIsEditingTotalPaid(false)}
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-bold text-white border border-white/20 cursor-pointer"
+                        >
+                          إلغاء
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isSavingTotalPaid}
+                          onClick={async () => {
+                            const parsed = parseFloat(
+                              String(totalPaidDraft)
+                                .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                                .trim()
+                            );
+                            if (isNaN(parsed) || parsed < 0) {
+                              showError('يرجى إدخال مبلغ صحيح لإجمالي المدفوع.');
+                              return;
+                            }
+                            const targetPaid = Number(parsed.toFixed(2));
+                            const delta = Number((targetPaid - totalPaidAmount).toFixed(2));
+                            setIsSavingTotalPaid(true);
+                            try {
+                              if (delta > 0.005) {
+                                await createPOPayment({
+                                  supplier_id: currentSupplierId,
+                                  po_number: null,
+                                  reference_type: 'paid_adjustment',
+                                  title: 'تسوية إجمالي المدفوع',
+                                  amount: delta,
+                                  due_date: null,
+                                  status: 'paid',
+                                  paid_at: new Date().toISOString(),
+                                  notes: 'تسوية يدوية لإجمالي المدفوع للمورد',
+                                });
+                              } else if (delta < -0.005) {
+                                let remainingToReduce = Math.abs(delta);
+                                const paidRowsOrdered = [...paidSupplierPayments].sort((a, b) => {
+                                  const aAdj = a.reference_type === 'paid_adjustment' ? 0 : 1;
+                                  const bAdj = b.reference_type === 'paid_adjustment' ? 0 : 1;
+                                  if (aAdj !== bAdj) return aAdj - bAdj;
+                                  return (b.paid_at || b.created_at || '').localeCompare(
+                                    a.paid_at || a.created_at || ''
+                                  );
+                                });
+                                for (const row of paidRowsOrdered) {
+                                  if (remainingToReduce <= 0.005) break;
+                                  const curAmt = Number(row.amount) || 0;
+                                  if (curAmt <= 0) continue;
+                                  const cut = Math.min(curAmt, remainingToReduce);
+                                  const nextAmt = Math.max(0, Number((curAmt - cut).toFixed(2)));
+                                  remainingToReduce = Math.max(
+                                    0,
+                                    Number((remainingToReduce - cut).toFixed(2))
+                                  );
+                                  if (nextAmt <= 0.005 && row.reference_type === 'paid_adjustment') {
+                                    await deletePOPayment(row.id);
+                                  } else {
+                                    await updatePOPayment(row.id, { amount: nextAmt });
+                                  }
+                                }
+                              }
+
+                              const refreshed = await fetchPOPayments().catch(() => []);
+                              if (Array.isArray(refreshed) && refreshed.length > 0) {
+                                setPoPayments(refreshed);
+                              }
+                              setIsEditingTotalPaid(false);
+                              showToast(
+                                `تم تحديث إجمالي المدفوع إلى ${toEnglishDigits(targetPaid.toLocaleString('en-US'))} ر.س بنجاح`
+                              );
+                            } catch (err: unknown) {
+                              showError(
+                                err instanceof Error ? err.message : 'تعذر تحديث إجمالي المدفوع.'
+                              );
+                            } finally {
+                              setIsSavingTotalPaid(false);
+                            }
+                          }}
+                          className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-[11px] font-extrabold text-white border border-emerald-400/50 cursor-pointer flex items-center gap-1"
+                        >
+                          {isSavingTotalPaid ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Check className="w-3 h-3" />
+                          )}
+                          <span>حفظ</span>
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="text-xl font-extrabold text-emerald-300 font-mono mt-2" dir="ltr">
+                        {toEnglishDigits(totalPaidAmount.toLocaleString('en-US'))}{' '}
+                        <span className="text-xs font-sans font-normal text-emerald-200/80">ر.س</span>
+                      </div>
+                      <div className="text-[11px] text-emerald-200/70 mt-1">
+                        الدفعات المسددة والموثقة بإيصال
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {/* KPI 3: المتبقي علينا للمورد (Editable inline + switches to Payments tab) */}

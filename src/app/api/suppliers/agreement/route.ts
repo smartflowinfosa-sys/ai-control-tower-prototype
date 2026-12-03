@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { revalidateTag } from 'next/cache';
+import { revalidatePath, revalidateTag } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
@@ -97,6 +97,8 @@ export async function PATCH(req: Request) {
     }
 
     revalidateTag('suppliers', 'max');
+    revalidatePath('/');
+    revalidatePath('/suppliers');
     return NextResponse.json({
       success: true,
       supplier: data || { id: supplierId, ...payload },
