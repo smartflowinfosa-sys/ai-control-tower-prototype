@@ -294,6 +294,15 @@ export async function POST(req: Request) {
       );
     }
 
+    const rawPaymentDate =
+      typeof body?.payment_date === 'string' && body.payment_date.trim()
+        ? body.payment_date.trim().slice(0, 10)
+        : '';
+    const resolvedPaidAt =
+      status === 'paid'
+        ? body?.paid_at || (rawPaymentDate ? `${rawPaymentDate}T12:00:00.000Z` : new Date().toISOString())
+        : null;
+
     const baseInsertPayload = {
       po_number,
       supplier_id: supplier_id || null,
@@ -301,7 +310,7 @@ export async function POST(req: Request) {
       amount: Number(amount.toFixed(2)),
       due_date,
       status,
-      paid_at: status === 'paid' ? (body?.paid_at || new Date().toISOString()) : null,
+      paid_at: resolvedPaidAt,
       receipt_url: body?.receipt_url || null,
       reminder_ticket_created: false,
       notes,
@@ -542,10 +551,21 @@ export async function PATCH(req: Request) {
     ) {
       updatePayload.status = body.status;
       if (body.status === 'paid') {
-        updatePayload.paid_at = body.paid_at || new Date().toISOString();
+        const rawPD =
+          typeof body.payment_date === 'string' && body.payment_date.trim()
+            ? body.payment_date.trim().slice(0, 10)
+            : '';
+        updatePayload.paid_at =
+          body.paid_at || (rawPD ? `${rawPD}T12:00:00.000Z` : new Date().toISOString());
       } else {
         updatePayload.paid_at = null;
       }
+    } else if (body.paid_at !== undefined || body.payment_date !== undefined) {
+      const rawPD =
+        typeof body.payment_date === 'string' && body.payment_date.trim()
+          ? body.payment_date.trim().slice(0, 10)
+          : '';
+      updatePayload.paid_at = body.paid_at || (rawPD ? `${rawPD}T12:00:00.000Z` : null);
     }
     if (body.receipt_url !== undefined) {
       updatePayload.receipt_url = body.receipt_url || null;

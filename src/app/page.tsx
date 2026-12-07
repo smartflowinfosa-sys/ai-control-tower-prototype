@@ -28,41 +28,20 @@ function computeAllSuppliersRemainingBalance(
     return raw.toLowerCase() === "paid" || raw === "مدفوعة";
   };
 
-  const countsTowardOpeningObligations = (pay: Record<string, unknown>): boolean => {
-    const poRef = String(pay.po_number || "").trim();
-    const refType = String(pay.reference_type || "").trim();
-    const titleStr = String(pay.title || "").trim();
-    if (refType === "paid_adjustment") return false;
-    const isUnlinked =
-      !poRef ||
-      poRef === "دفعة عامة" ||
-      poRef === "بدون أمر شراء" ||
-      poRef === "GENERAL" ||
-      refType === "opening_balance" ||
-      refType === "direct_claim";
-    if (!isUnlinked) return false;
-    // Paid transfers (without opening_balance tag) settle existing obligations rather than adding new debt
-    if (isPaidStatus(pay.status)) {
-      return refType === "opening_balance" || titleStr.includes("رصيد افتتاحي");
-    }
-    return true;
-  };
-
-  const matchedPoKeys = new Set<string>();
   const matchedPaymentIds = new Set<string>();
   let totalRemaining = 0;
 
-  // Match the exact per-supplier calculation used in SuppliersClient.tsx
+  // Strictly match SuppliersClient.tsx: Remaining Due equals open/pending rows in po_payments
+  // (never double-counting archived POs that already have entries or were consolidated into po_payments).
   for (const sup of suppliersRows) {
     const supId = String(sup.id || "").trim();
     if (!supId) continue;
 
     const supplierPOs = poRows.filter((po) => String(po.supplier_id || "").trim() === supId);
     const supplierPoNumbers = new Set<string>();
-    for (const [idx, po] of supplierPOs.entries()) {
+    for (const po of supplierPOs) {
       const poNum = String(po.po_number || "").trim();
       if (poNum) supplierPoNumbers.add(poNum);
-      matchedPoKeys.add(String(po.id || `${poNum}-${idx}`));
     }
 
     const supplierPayments = paymentRows.filter((pay) => {
@@ -74,53 +53,31 @@ function computeAllSuppliersRemainingBalance(
       matchedPaymentIds.add(String(pay.id || `pay-${supId}-${idx}`));
     }
 
-    const poTotalValue = supplierPOs.reduce((sum, po) => sum + (Number(po.total_cost) || 0), 0);
-    const unlinkedPaymentsValue = supplierPayments
-      .filter(countsTowardOpeningObligations)
-      .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
-    const totalTransactionsValue = Number((poTotalValue + unlinkedPaymentsValue).toFixed(2));
-
-    const totalPaidAmount = Number(
+    const openInstallmentsSum = Number(
       supplierPayments
-        .filter((pay) => isPaidStatus(pay.status))
+        .filter((pay) => !isPaidStatus(pay.status) && Number(pay.amount) > 0.005)
         .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
         .toFixed(2)
     );
 
-    const autoBalance = Math.max(0, Number((totalTransactionsValue - totalPaidAmount).toFixed(2)));
     const hasManualOverride = sup.manual_balance_due !== null && sup.manual_balance_due !== undefined;
     const supplierBalance = hasManualOverride
       ? Math.max(0, Number(sup.manual_balance_due) || 0)
-      : autoBalance;
+      : openInstallmentsSum;
 
     totalRemaining += supplierBalance;
   }
 
-  // Account for any orphan POs or orphan payments without a matched supplier row
-  const orphanPOs = poRows.filter((po, idx) => {
-    const supId = String(po.supplier_id || "").trim();
-    const poNum = String(po.po_number || "").trim();
-    const key = String(po.id || `${poNum}-${idx}`);
-    return !supId || (!suppliersRows.some((s) => String(s.id || "").trim() === supId) && !matchedPoKeys.has(key));
-  });
-  if (orphanPOs.length > 0) {
-    const orphanPoNumbers = new Set(
-      orphanPOs.map((po) => String(po.po_number || "").trim()).filter(Boolean)
-    );
-    const orphanPayments = paymentRows.filter((pay, idx) => {
+  // Include any unmatched open rows in po_payments so totals stay reconciled
+  const unmatchedOpenSum = paymentRows
+    .filter((pay, idx) => {
       const pid = String(pay.id || `orphan-pay-${idx}`);
       if (matchedPaymentIds.has(pid)) return false;
-      const payPoNum = String(pay.po_number || "").trim();
-      return Boolean(payPoNum) && orphanPoNumbers.has(payPoNum);
-    });
-    const orphanPoTotal = orphanPOs.reduce((sum, po) => sum + (Number(po.total_cost) || 0), 0);
-    const orphanPaid = orphanPayments
-      .filter((pay) => isPaidStatus(pay.status))
-      .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
-    totalRemaining += Math.max(0, Number((orphanPoTotal - orphanPaid).toFixed(2)));
-  }
+      return !isPaidStatus(pay.status) && Number(pay.amount) > 0.005;
+    })
+    .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
 
-  return Number(totalRemaining.toFixed(2));
+  return Number((totalRemaining + unmatchedOpenSum).toFixed(2));
 }
 
 async function fetchDashboardData(): Promise<{

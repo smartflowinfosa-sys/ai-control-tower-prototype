@@ -516,11 +516,28 @@ export default function SuppliersClient({
   const [isSavingPayment, setIsSavingPayment] = useState<boolean>(false);
 
   // Settle Payment & Receipt Upload Modal State
+  const getTodayLocalIso = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
   const [paymentToSettle, setPaymentToSettle] = useState<SupabasePOPayment | null>(null);
   const [settleAmountStr, setSettleAmountStr] = useState<string>('');
+  const [settlePaidDate, setSettlePaidDate] = useState<string>(() => getTodayLocalIso());
   const [settlePaymentMethod, setSettlePaymentMethod] = useState<string>('غير محدد بعد (مرن)');
   const [receiptFileToUpload, setReceiptFileToUpload] = useState<File | null>(null);
   const [isSettlingPayment, setIsSettlingPayment] = useState<boolean>(false);
+
+  // Edit Completed (Paid) Payment Modal State
+  const [editingPaidPayment, setEditingPaidPayment] = useState<SupabasePOPayment | null>(null);
+  const [editPaidTitle, setEditPaidTitle] = useState<string>('');
+  const [editPaidRefType, setEditPaidRefType] = useState<'opening_balance' | 'direct_claim' | 'po'>('po');
+  const [editPaidPoNumber, setEditPaidPoNumber] = useState<string>('');
+  const [editPaidAmountStr, setEditPaidAmountStr] = useState<string>('');
+  const [editPaidDateStr, setEditPaidDateStr] = useState<string>(() => getTodayLocalIso());
+  const [editPaidMethod, setEditPaidMethod] = useState<string>('تحويل بنكي');
+  const [editPaidReceiptUrl, setEditPaidReceiptUrl] = useState<string>('');
+  const [editPaidReceiptFile, setEditPaidReceiptFile] = useState<File | null>(null);
+  const [isSavingPaidPaymentEdit, setIsSavingPaidPaymentEdit] = useState<boolean>(false);
 
   // PO Invoice Upload / Edit / Delete State inside PO Details & Edit PO Modal
   const [isEditingPOInvoice, setIsEditingPOInvoice] = useState<boolean>(false);
@@ -540,6 +557,7 @@ export default function SuppliersClient({
   const [supPayDueDate, setSupPayDueDate] = useState<string>('');
   const [supPayNoDueDate, setSupPayNoDueDate] = useState<boolean>(false);
   const [supPayIsAlreadyPaid, setSupPayIsAlreadyPaid] = useState<boolean>(false);
+  const [supPayPaidDate, setSupPayPaidDate] = useState<string>(() => getTodayLocalIso());
   const [supPayPaymentMethod, setSupPayPaymentMethod] = useState<string>('غير محدد بعد (مرن)');
   const [supPayAttachmentUrl, setSupPayAttachmentUrl] = useState<string>('');
   const [supPayAttachmentFile, setSupPayAttachmentFile] = useState<File | null>(null);
@@ -893,6 +911,11 @@ export default function SuppliersClient({
       return;
     }
 
+    if (supPayIsAlreadyPaid && !supPayPaidDate) {
+      showError('يرجى تحديد تاريخ السداد الفعلي.');
+      return;
+    }
+
     if (supPayReferenceType === 'po' && (!supPayPoRef.trim() || supPayPoRef === 'دفعة عامة')) {
       showError('يرجى اختيار أمر الشراء المرتبط بهذه الدفعة أو اختيار رصيد افتتاحي / مطالبة بدون أمر شراء.');
       return;
@@ -951,7 +974,8 @@ export default function SuppliersClient({
         showToast('تم تحديث بيانات الدفعة المستحقة للمورد بنجاح');
       } else {
         const isPaidTransfer = Boolean(supPayIsAlreadyPaid);
-        const paidTimestamp = new Date().toISOString();
+        const resolvedPaidDate = supPayPaidDate || getTodayLocalIso();
+        const paidTimestamp = `${resolvedPaidDate}T12:00:00.000Z`;
         const created = await createPOPayment({
           po_number: resolvedPoNumber,
           supplier_id: selectedProfileSupplier.id,
@@ -1009,6 +1033,7 @@ export default function SuppliersClient({
       setSupPayDueDate('');
       setSupPayNoDueDate(false);
       setSupPayIsAlreadyPaid(false);
+      setSupPayPaidDate(getTodayLocalIso());
       setSupPayPaymentMethod('غير محدد بعد (مرن)');
       setSupPayAttachmentUrl('');
       setSupPayAttachmentFile(null);
@@ -1146,8 +1171,110 @@ export default function SuppliersClient({
   const handleOpenSettlePaymentModal = (pay: SupabasePOPayment) => {
     setPaymentToSettle(pay);
     setSettleAmountStr(String(pay.amount));
+    setSettlePaidDate(getTodayLocalIso());
     setSettlePaymentMethod(pay.payment_method || 'تحويل بنكي');
     setReceiptFileToUpload(null);
+  };
+
+  const handleOpenEditPaidPaymentModal = (pay: SupabasePOPayment) => {
+    setEditingPaidPayment(pay);
+    setEditPaidTitle(pay.title || '');
+    const isOpening =
+      pay.reference_type === 'opening_balance' ||
+      String(pay.title || '').includes('رصيد افتتاحي') ||
+      String(pay.po_number || '').includes('رصيد افتتاحي');
+    const isDirect =
+      !isOpening &&
+      (pay.reference_type === 'direct_claim' ||
+        !pay.po_number ||
+        pay.po_number === 'دفعة عامة' ||
+        pay.po_number === 'بدون أمر شراء');
+    setEditPaidRefType(isOpening ? 'opening_balance' : isDirect ? 'direct_claim' : 'po');
+    setEditPaidPoNumber(pay.po_number || '');
+    setEditPaidAmountStr(String(pay.amount ?? ''));
+    const extractedDate = pay.paid_at
+      ? toEnglishDigits(new Date(pay.paid_at).toLocaleDateString('en-CA'))
+      : pay.due_date
+      ? toEnglishDigits(pay.due_date.slice(0, 10))
+      : getTodayLocalIso();
+    setEditPaidDateStr(/^\d{4}-\d{2}-\d{2}$/.test(extractedDate) ? extractedDate : getTodayLocalIso());
+    setEditPaidMethod(pay.payment_method || 'تحويل بنكي');
+    setEditPaidReceiptUrl(pay.receipt_url || '');
+    setEditPaidReceiptFile(null);
+  };
+
+  const handleConfirmEditPaidPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPaidPayment || isSavingPaidPaymentEdit) return;
+
+    const cleanAmount = parseFloat(
+      String(editPaidAmountStr)
+        .replace(/[٠-٩]/g, (d) => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+        .trim()
+    );
+    if (!editPaidTitle.trim() || isNaN(cleanAmount) || cleanAmount <= 0 || !editPaidDateStr) {
+      showError('يرجى إدخال البيان والمبلغ المسدد وتاريخ السداد الفعلي بشكل صحيح.');
+      return;
+    }
+
+    const resolvedPoNum =
+      editPaidRefType === 'opening_balance' || editPaidRefType === 'direct_claim'
+        ? null
+        : editPaidPoNumber.trim() || null;
+
+    setIsSavingPaidPaymentEdit(true);
+    try {
+      let finalReceiptUrl: string | null = editPaidReceiptUrl.trim() || null;
+      if (editPaidReceiptFile) {
+        const uploaded = await uploadProcurementReceipt(
+          editPaidReceiptFile,
+          resolvedPoNum || `SUP-${selectedProfileSupplier?.id?.slice(0, 6) || 'GENERAL'}`
+        );
+        finalReceiptUrl = uploaded.publicUrl;
+      }
+
+      const paidTimestamp = `${editPaidDateStr}T12:00:00.000Z`;
+      const updated = await updatePOPayment(editingPaidPayment.id, {
+        title: editPaidTitle.trim(),
+        po_number: resolvedPoNum,
+        reference_type: editPaidRefType,
+        amount: Number(cleanAmount.toFixed(2)),
+        paid_at: paidTimestamp,
+        payment_method: editPaidMethod || null,
+        receipt_url: finalReceiptUrl,
+      });
+
+      const refreshed = await fetchPOPayments().catch(() => []);
+      if (Array.isArray(refreshed) && refreshed.length > 0) {
+        setPoPayments(refreshed);
+      } else {
+        setPoPayments((prev) =>
+          prev.map((p) =>
+            p.id === editingPaidPayment.id
+              ? {
+                  ...p,
+                  ...updated,
+                  title: editPaidTitle.trim(),
+                  po_number: resolvedPoNum,
+                  reference_type: editPaidRefType,
+                  amount: Number(cleanAmount.toFixed(2)),
+                  paid_at: paidTimestamp,
+                  payment_method: editPaidMethod || null,
+                  receipt_url: finalReceiptUrl,
+                }
+              : p
+          )
+        );
+      }
+
+      setEditingPaidPayment(null);
+      setEditPaidReceiptFile(null);
+      showToast('تم تحديث بيانات الدفعة المسددة وإعادة احتساب الأرصدة بنجاح');
+    } catch (err: unknown) {
+      showError(err instanceof Error ? err.message : 'تعذر تعديل بيانات الدفعة المسددة.');
+    } finally {
+      setIsSavingPaidPaymentEdit(false);
+    }
   };
 
   const handleConfirmSettlePayment = async (e: React.FormEvent) => {
@@ -1165,6 +1292,11 @@ export default function SuppliersClient({
       showError(
         `يرجى إدخال مبلغ مسدد صحيح بين 0.01 و ${toEnglishDigits(fullRowAmount.toLocaleString('en-US'))} ر.س.`
       );
+      return;
+    }
+
+    if (!settlePaidDate) {
+      showError('يرجى تحديد تاريخ السداد الفعلي.');
       return;
     }
 
@@ -1187,7 +1319,8 @@ export default function SuppliersClient({
         }
       }
 
-      const paidTimestamp = new Date().toISOString();
+      const resolvedPaidDate = settlePaidDate || getTodayLocalIso();
+      const paidTimestamp = `${resolvedPaidDate}T12:00:00.000Z`;
 
       if (isPartialSettlement) {
         const remainingBalance = Math.max(0, Number((fullRowAmount - cleanPaidAmount).toFixed(2)));
@@ -3507,57 +3640,6 @@ export default function SuppliersClient({
             (Boolean(pay.po_number) && supplierPoNumbers.has(String(pay.po_number)))
         );
 
-        // 1. إجمالي قيمة التعاملات = sum(PO total_cost) + sum(opening balance due items)
-        const poTotalValue = allSupplierPOs.reduce(
-          (sum, po) => sum + (Number(po.totalCost) || 0),
-          0
-        );
-        const unlinkedPaymentsValue = supplierPayments
-          .filter((pay) => {
-            const poRef = String(pay.po_number || '').trim();
-            const refType = String(pay.reference_type || '').trim();
-            const titleStr = String(pay.title || '').trim();
-            if (refType === 'paid_adjustment') return false;
-            const isUnlinked =
-              !poRef ||
-              poRef === 'دفعة عامة' ||
-              poRef === 'بدون أمر شراء' ||
-              poRef === 'GENERAL' ||
-              refType === 'opening_balance' ||
-              refType === 'direct_claim';
-            if (!isUnlinked) return false;
-            if (pay.status === 'paid' || pay.status === 'مدفوعة') {
-              return refType === 'opening_balance' || titleStr.includes('رصيد افتتاحي');
-            }
-            return true;
-          })
-          .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0);
-        const totalTransactionsValue = Number((poTotalValue + unlinkedPaymentsValue).toFixed(2));
-
-        // 2. إجمالي المدفوع = sum(amount where status is paid/مدفوعة)
-        const totalPaidAmount = Number(
-          supplierPayments
-            .filter((pay) => pay.status === 'paid' || pay.status === 'مدفوعة')
-            .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
-            .toFixed(2)
-        );
-
-        // 3. المتبقي علينا للمورد = manual override OR (Total Transactions / POs - Total Paid)
-        // Guarantees partial payments & manually logged transfers never leave a stale balance.
-        const autoCalculatedBalanceOwed = Math.max(
-          0,
-          Number((totalTransactionsValue - totalPaidAmount).toFixed(2))
-        );
-
-        const manualBalanceOverride =
-          localManualOverrides[currentSupplierId]?.manual_balance_due !== undefined
-            ? localManualOverrides[currentSupplierId]?.manual_balance_due
-            : sup.manual_balance_due;
-        const remainingBalanceOwed =
-          manualBalanceOverride !== null && manualBalanceOverride !== undefined
-            ? Number(manualBalanceOverride)
-            : autoCalculatedBalanceOwed;
-
         // FIFO Unpaid Payments Ledger: open installments with amount > 0, sorted by due_date ASC
         const fifoUnpaidPayments = [...supplierPayments]
           .filter(
@@ -3580,6 +3662,36 @@ export default function SuppliersClient({
               Number(pay.amount) > 0.005
           )
           .sort((a, b) => (b.paid_at || b.due_date || '').localeCompare(a.paid_at || a.due_date || ''));
+
+        // 2. إجمالي المدفوع = sum(amount where status is paid/مدفوعة)
+        const totalPaidAmount = Number(
+          supplierPayments
+            .filter((pay) => pay.status === 'paid' || pay.status === 'مدفوعة')
+            .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
+            .toFixed(2)
+        );
+
+        // 3. المتبقي علينا للمورد = manual override OR exact sum of open rows in "الدفعات المستحقة علينا"
+        // Strictly avoids double-counting archived POs on top of po_payments.
+        const autoCalculatedBalanceOwed = Number(
+          fifoUnpaidPayments
+            .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
+            .toFixed(2)
+        );
+
+        const manualBalanceOverride =
+          localManualOverrides[currentSupplierId]?.manual_balance_due !== undefined
+            ? localManualOverrides[currentSupplierId]?.manual_balance_due
+            : sup.manual_balance_due;
+        const remainingBalanceOwed =
+          manualBalanceOverride !== null && manualBalanceOverride !== undefined
+            ? Number(manualBalanceOverride)
+            : autoCalculatedBalanceOwed;
+
+        // 1. إجمالي قيمة التعاملات = Total Paid + Remaining Due (reconciles 100% with tables below)
+        const totalTransactionsValue = Number(
+          (totalPaidAmount + remainingBalanceOwed).toFixed(2)
+        );
 
         // 4. كميات متبقية لنا عند المورد = sum(Math.max(0, agreed_units - received_units)) across all supplier POs
         const supplierRemainingQtyPOs = allSupplierPOs.filter((po) => {
@@ -4993,34 +5105,51 @@ export default function SuppliersClient({
                             </select>
                           </div>
 
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between gap-1">
-                              <label className="text-white/80 font-bold block">تاريخ الاستحقاق:</label>
-                              <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-200 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={supPayNoDueDate}
-                                  onChange={(e) => {
-                                    setSupPayNoDueDate(e.target.checked);
-                                    if (e.target.checked) setSupPayDueDate('');
-                                  }}
-                                  className="w-3.5 h-3.5 rounded accent-slate-300 cursor-pointer"
-                                />
-                                <span>بدون (لم يتم الاتفاق على موعد محدد)</span>
+                          {supPayIsAlreadyPaid ? (
+                            <div className="space-y-1.5">
+                              <label className="text-emerald-200 font-bold block">
+                                تاريخ السداد الفعلي:
                               </label>
-                            </div>
-                            {supPayNoDueDate ? (
-                              <div className="w-full bg-white/5 border border-white/15 rounded-xl px-3 py-2 text-white/60 text-xs font-bold">
-                                بدون تاريخ محدد
-                              </div>
-                            ) : (
-                              <CleanRtlDateInput
-                                value={supPayDueDate}
-                                onChange={setSupPayDueDate}
-                                required={!supPayNoDueDate}
+                              <input
+                                type="date"
+                                lang="en"
+                                dir="ltr"
+                                required
+                                value={supPayPaidDate}
+                                onChange={(e) => setSupPayPaidDate(e.target.value)}
+                                className="w-full bg-white/10 border border-emerald-400/40 rounded-xl px-3 py-2 text-white font-mono text-xs outline-none focus:border-emerald-300 [color-scheme:dark]"
                               />
-                            )}
-                          </div>
+                            </div>
+                          ) : (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-1">
+                                <label className="text-white/80 font-bold block">تاريخ الاستحقاق:</label>
+                                <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-200 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={supPayNoDueDate}
+                                    onChange={(e) => {
+                                      setSupPayNoDueDate(e.target.checked);
+                                      if (e.target.checked) setSupPayDueDate('');
+                                    }}
+                                    className="w-3.5 h-3.5 rounded accent-slate-300 cursor-pointer"
+                                  />
+                                  <span>بدون (لم يتم الاتفاق على موعد محدد)</span>
+                                </label>
+                              </div>
+                              {supPayNoDueDate ? (
+                                <div className="w-full bg-white/5 border border-white/15 rounded-xl px-3 py-2 text-white/60 text-xs font-bold">
+                                  بدون تاريخ محدد
+                                </div>
+                              ) : (
+                                <CleanRtlDateInput
+                                  value={supPayDueDate}
+                                  onChange={setSupPayDueDate}
+                                  required={!supPayNoDueDate}
+                                />
+                              )}
+                            </div>
+                          )}
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -5342,6 +5471,7 @@ export default function SuppliersClient({
                             setSupPayDueDate('');
                             setSupPayNoDueDate(true);
                             setSupPayIsAlreadyPaid(true);
+                            setSupPayPaidDate(getTodayLocalIso());
                             setSupPayPaymentMethod('تحويل بنكي');
                             setSupPayAttachmentUrl('');
                             setSupPayAttachmentFile(null);
@@ -5370,12 +5500,13 @@ export default function SuppliersClient({
                               <th className="px-4 py-3">المبلغ المسدد</th>
                               <th className="px-4 py-3">تاريخ السداد</th>
                               <th className="px-4 py-3 text-center">إيصال التحويل</th>
+                              <th className="px-4 py-3 text-center">إجراء</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-white/10">
                             {paidSupplierPayments.length === 0 ? (
                               <tr>
-                                <td colSpan={5} className="py-6 text-center text-white/60">
+                                <td colSpan={6} className="py-6 text-center text-white/60">
                                   لا توجد دفعات مسددة مسجلة لهذا المورد حتى الآن
                                 </td>
                               </tr>
@@ -5440,6 +5571,17 @@ export default function SuppliersClient({
                                       ) : (
                                         <span className="text-white/40 italic">بدون إيصال مرفق</span>
                                       )}
+                                    </td>
+                                    <td className="px-4 py-3 text-center">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleOpenEditPaidPaymentModal(pay)}
+                                        className="p-1.5 text-teal-200 bg-white/[0.06] hover:bg-teal-500/25 border border-white/15 hover:border-teal-400/40 rounded-lg transition-all cursor-pointer inline-flex items-center justify-center"
+                                        title="تعديل الدفعة المسددة"
+                                        aria-label="تعديل الدفعة المسددة"
+                                      >
+                                        <Pencil className="w-3.5 h-3.5" />
+                                      </button>
                                     </td>
                                   </tr>
                                 );
@@ -7499,6 +7641,20 @@ export default function SuppliersClient({
                   )}
                 </div>
 
+                {/* Actual Payment Date (تاريخ السداد الفعلي) */}
+                <div className="space-y-1.5">
+                  <label className="block font-bold text-white/85">تاريخ السداد الفعلي:</label>
+                  <input
+                    type="date"
+                    lang="en"
+                    dir="ltr"
+                    required
+                    value={settlePaidDate}
+                    onChange={(e) => setSettlePaidDate(e.target.value)}
+                    className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-xs outline-none focus:border-emerald-400 [color-scheme:dark]"
+                  />
+                </div>
+
                 {/* Payment Method Selector */}
                 <div className="space-y-1.5">
                   <label className="block font-bold text-white/85">طريقة السداد:</label>
@@ -7568,6 +7724,183 @@ export default function SuppliersClient({
           </div>
         );
       })()}
+
+      {/* Modal: Edit Completed (Paid) Payment Row */}
+      {editingPaidPayment && (
+        <div className="fixed inset-0 z-[95] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-in fade-in">
+          <div className="font-sans bg-zinc-950/95 rounded-3xl w-full max-w-md p-6 space-y-4 text-white border border-teal-500/35 shadow-[0_24px_70px_rgba(0,0,0,0.85)]">
+            <div className="flex items-center justify-between border-b border-white/15 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2.5 rounded-xl bg-teal-500/20 border border-teal-400/40 text-teal-300">
+                  <Pencil className="w-4 h-4" />
+                </div>
+                <div>
+                  <h4 className="text-base font-extrabold text-white">تعديل بيانات الدفعة المسددة</h4>
+                  <p className="text-xs font-mono text-teal-200" dir="ltr">
+                    {toEnglishDigits(editingPaidPayment.po_number || 'دفعة مسددة')}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingPaidPayment(null);
+                  setEditPaidReceiptFile(null);
+                }}
+                disabled={isSavingPaidPaymentEdit}
+                className="text-white/60 hover:text-white bg-white/10 p-1.5 rounded-full cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmEditPaidPayment} className="space-y-3.5 text-xs">
+              <div className="space-y-1.5">
+                <label className="block font-bold text-white/85">نوع المرجع:</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { id: 'po', label: 'أمر شراء (PO)' },
+                    { id: 'opening_balance', label: 'رصيد افتتاحي' },
+                    { id: 'direct_claim', label: 'بدون أمر شراء' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        setEditPaidRefType(opt.id as 'opening_balance' | 'direct_claim' | 'po')
+                      }
+                      className={`px-2.5 py-2 rounded-xl border font-bold transition-all cursor-pointer ${
+                        editPaidRefType === opt.id
+                          ? 'bg-teal-500/25 border-teal-400/60 text-teal-100'
+                          : 'bg-white/5 border-white/15 text-white/70 hover:text-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {editPaidRefType === 'po' && (
+                <div className="space-y-1">
+                  <label className="block font-bold text-white/85">رقم أمر الشراء:</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    lang="en"
+                    value={editPaidPoNumber}
+                    onChange={(e) => setEditPaidPoNumber(e.target.value)}
+                    placeholder="PO-..."
+                    className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-xs outline-none focus:border-teal-400"
+                  />
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block font-bold text-white/85">البيان:</label>
+                <input
+                  type="text"
+                  required
+                  value={editPaidTitle}
+                  onChange={(e) => setEditPaidTitle(e.target.value)}
+                  className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white text-xs outline-none focus:border-teal-400"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="block font-bold text-emerald-200">المبلغ المسدد (ر.س):</label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    lang="en"
+                    dir="ltr"
+                    required
+                    value={editPaidAmountStr}
+                    onChange={(e) =>
+                      setEditPaidAmountStr(sanitizeEnglishNumericInput(e.target.value, true))
+                    }
+                    className="w-full bg-white/10 border border-emerald-400/40 rounded-xl px-3 py-2 text-white font-mono text-xs font-extrabold outline-none focus:border-emerald-300"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="block font-bold text-white/85">تاريخ السداد الفعلي:</label>
+                  <input
+                    type="date"
+                    lang="en"
+                    dir="ltr"
+                    required
+                    value={editPaidDateStr}
+                    onChange={(e) => setEditPaidDateStr(e.target.value)}
+                    className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-xs outline-none focus:border-teal-400 [color-scheme:dark]"
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label className="block font-bold text-white/85">طريقة السداد:</label>
+                <select
+                  value={editPaidMethod}
+                  onChange={(e) => setEditPaidMethod(e.target.value)}
+                  className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white text-xs outline-none focus:border-teal-400 cursor-pointer"
+                >
+                  <option value="تحويل بنكي" className="bg-slate-900 text-white">تحويل بنكي</option>
+                  <option value="كاش" className="bg-slate-900 text-white">كاش</option>
+                  <option value="شيك" className="bg-slate-900 text-white">شيك</option>
+                  <option value="دفعات مجدولة" className="bg-slate-900 text-white">دفعات مجدولة</option>
+                  <option value="غير محدد بعد (مرن)" className="bg-slate-900 text-white">غير محدد بعد (مرن)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block font-bold text-white/85">إيصال التحويل (رابط أو رفع ملف جديد):</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  lang="en"
+                  value={editPaidReceiptUrl}
+                  onChange={(e) => setEditPaidReceiptUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="w-full bg-white/10 border border-white/20 rounded-xl px-3 py-2 text-white font-mono text-[11px] outline-none focus:border-teal-400"
+                />
+                <input
+                  type="file"
+                  accept="image/*,application/pdf"
+                  onChange={(e) => setEditPaidReceiptFile(e.target.files?.[0] || null)}
+                  className="w-full bg-white/10 border border-white/20 rounded-xl p-2 text-white text-xs file:mr-2.5 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-teal-500/30 file:text-teal-100 cursor-pointer"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingPaidPayment(null);
+                    setEditPaidReceiptFile(null);
+                  }}
+                  disabled={isSavingPaidPaymentEdit}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-white/10 hover:bg-white/20 border border-white/20 text-white cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingPaidPaymentEdit}
+                  className="px-5 py-2 rounded-xl text-xs font-extrabold bg-teal-600 hover:bg-teal-500 text-white border border-teal-400/50 transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {isSavingPaidPaymentEdit ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Check className="w-3.5 h-3.5" />
+                  )}
+                  <span>حفظ التعديلات</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Modal: Create Consolidated Multi-Item Purchase Order (إنشاء أمر شراء جديد) */}
       {isCreatePOModalOpen && (() => {
