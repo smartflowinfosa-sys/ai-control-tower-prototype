@@ -5,6 +5,7 @@ import { authOptions } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import { isClosedOrArchivedPO } from "@/lib/poAuth";
+import { isAdminRole, normalizePermissions, getFirstAllowedHref } from "@/lib/permissions";
 import DashboardClientView, {
   type DashboardLiveKpis,
   type DashboardInventoryRow,
@@ -193,16 +194,49 @@ async function DashboardContent() {
     redirect("/login");
   }
 
-  const rawRole = (session.user as { role?: string } | undefined)?.role || "";
-  const role = rawRole.toUpperCase();
-  const isSuperAdminOrAdmin = role === "SUPERADMIN" || role === "ADMIN";
-  const isInventory = rawRole.toLowerCase() === "inventory";
+  const sessionUser = session.user as {
+    id?: string;
+    username?: string | null;
+    role?: string;
+    permissions?: string[] | null;
+    allowed_sections?: string[] | null;
+  } | undefined;
+  const rawRole = sessionUser?.role || "";
+  const isSuperAdminOrAdmin = isAdminRole(rawRole);
 
   if (!isSuperAdminOrAdmin) {
-    if (isInventory) {
-      redirect("/inventory");
+    let effectivePerms = normalizePermissions(
+      sessionUser?.permissions,
+      sessionUser?.allowed_sections
+    );
+
+    // Check latest permissions directly from Supabase so admin updates take effect immediately
+    try {
+      const supabaseAdmin = getSupabaseAdmin();
+      const userId = String(sessionUser?.id || "").trim();
+      const username = String(sessionUser?.username || "").trim();
+      let dbRow: Record<string, unknown> | null = null;
+      if (userId) {
+        const res = await supabaseAdmin.from("app_users").select("*").eq("id", userId).maybeSingle();
+        if (!res.error && res.data) dbRow = res.data as Record<string, unknown>;
+      } else if (username) {
+        const res = await supabaseAdmin
+          .from("app_users")
+          .select("*")
+          .ilike("username", username.replace(/[%_\\]/g, "\\$&"))
+          .maybeSingle();
+        if (!res.error && res.data) dbRow = res.data as Record<string, unknown>;
+      }
+      if (dbRow) {
+        effectivePerms = normalizePermissions(dbRow.permissions, dbRow.allowed_sections);
+      }
+    } catch {
+      // Fallback to session permissions
     }
-    redirect("/operations/quantity");
+
+    if (!effectivePerms.includes("dashboard")) {
+      redirect(getFirstAllowedHref(rawRole, effectivePerms));
+    }
   }
 
   const dashboardData = await fetchDashboardData().catch((err) => {

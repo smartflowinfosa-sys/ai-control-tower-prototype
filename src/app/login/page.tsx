@@ -5,6 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { signIn, getSession } from "next-auth/react";
 import Image from "next/image";
 import { motion, AnimatePresence } from "framer-motion";
+import { getFirstAllowedHref } from "@/lib/permissions";
 import {
   Eye,
   EyeOff,
@@ -50,12 +51,15 @@ function LoginForm() {
         setError("بيانات الاعتماد غير صحيحة، يرجى التحقق وإعادة المحاولة.");
       } else if (res?.ok) {
         const session = await getSession();
-        const userRole = (session?.user as { role?: string } | undefined)?.role?.toLowerCase();
-        if (userRole === "inventory") {
-          router.push("/inventory");
-        } else {
-          router.push("/dashboard");
-        }
+        const sessionUser = session?.user as
+          | { role?: string; permissions?: string[] | null; allowed_sections?: string[] | null }
+          | undefined;
+        const targetHref = getFirstAllowedHref(
+          sessionUser?.role,
+          sessionUser?.permissions,
+          sessionUser?.allowed_sections
+        );
+        router.push(targetHref);
       }
     } catch (err) {
       setError("تعذر الاتصال بالخادم حالياً، يرجى المحاولة لاحقاً.");

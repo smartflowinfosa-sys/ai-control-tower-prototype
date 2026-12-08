@@ -19,7 +19,7 @@ export async function GET() {
     if (session.user.id) {
       query = query.eq("id", session.user.id);
     } else {
-      query = query.eq("username", (session.user as any).username);
+      query = query.ilike("username", String((session.user as any).username || "").trim());
     }
 
     const { data: user, error } = await query.single();
@@ -116,7 +116,7 @@ export async function PUT(req: Request) {
     if (session.user.id) {
       updateQuery = updateQuery.eq("id", session.user.id);
     } else {
-      updateQuery = updateQuery.eq("username", (session.user as any).username);
+      updateQuery = updateQuery.ilike("username", String((session.user as any).username || "").trim());
     }
 
     const { data: updatedUser, error: updateError } = await updateQuery

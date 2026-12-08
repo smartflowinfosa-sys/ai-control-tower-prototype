@@ -2,6 +2,7 @@ import { NextAuthOptions } from "next-auth";
 import CredentialsProvider from "next-auth/providers/credentials";
 import bcrypt from "bcryptjs";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
+import { normalizePermissions } from "@/lib/permissions";
 
 export const authOptions: NextAuthOptions = {
   providers: [
@@ -12,41 +13,64 @@ export const authOptions: NextAuthOptions = {
         password: { label: "كلمة المرور", type: "password" }
       },
       async authorize(credentials) {
-        if (!credentials?.username || !credentials?.password) return null;
+        const rawUsername = String(credentials?.username || "").trim();
+        const rawPassword = String(credentials?.password || "");
+        if (!rawUsername || !rawPassword) return null;
 
         const supabaseAdmin = getSupabaseAdmin();
+        const escapedPattern = rawUsername.replace(/[%_\\]/g, "\\$&");
+
         let { data: users, error } = await supabaseAdmin
           .from('app_users')
-          .select('id, username, role, password, name_ar, name_en, email, job_title, preferred_language, allowed_sections')
-          .eq('username', credentials.username);
+          .select('id, username, role, password, name_ar, name_en, email, job_title, preferred_language, permissions, allowed_sections')
+          .ilike('username', escapedPattern);
 
-        if (error && (/allowed_sections/i.test(error.message || '') || error.code === '42703')) {
-          const fallback = await supabaseAdmin
+        if (error && (/permissions|allowed_sections/i.test(error.message || '') || error.code === '42703' || error.code === 'PGRST204')) {
+          const fallbackWithSections = await supabaseAdmin
             .from('app_users')
-            .select('id, username, role, password, name_ar, name_en, email, job_title, preferred_language')
-            .eq('username', credentials.username);
-          users = (fallback.data || []).map((u) => ({ ...u, allowed_sections: null }));
-          error = fallback.error;
+            .select('id, username, role, password, name_ar, name_en, email, job_title, preferred_language, allowed_sections')
+            .ilike('username', escapedPattern);
+
+          if (!fallbackWithSections.error) {
+            users = (fallbackWithSections.data || []).map((u) => ({ ...u, permissions: null }));
+            error = null;
+          } else {
+            const minimalFallback = await supabaseAdmin
+              .from('app_users')
+              .select('id, username, role, password, name_ar, name_en, email, job_title, preferred_language')
+              .ilike('username', escapedPattern);
+            users = (minimalFallback.data || []).map((u) => ({
+              ...u,
+              permissions: null,
+              allowed_sections: null,
+            }));
+            error = minimalFallback.error;
+          }
         }
 
-        console.log(`[NextAuth Authorize] Query username: "${credentials.username}", rows returned: ${users?.length ?? 0}, error:`, error);
+        console.log(`[NextAuth Authorize] Query username: "${rawUsername}", rows returned: ${users?.length ?? 0}, error:`, error);
 
         if (error) {
           console.error("[NextAuth Authorize] Supabase query error:", error.message);
           throw new Error("اسم المستخدم غير صحيح");
         }
 
-        const user = users && users.length > 0 ? users[0] : null;
+        const matchedRows = (users || []).filter(
+          (u) => String(u.username || "").trim().toLowerCase() === rawUsername.toLowerCase()
+        );
+        const user = matchedRows[0] || (users && users.length > 0 ? users[0] : null);
 
         if (!user) {
           throw new Error("اسم المستخدم غير صحيح");
         }
 
-        const passwordsMatch = await bcrypt.compare(credentials.password, user.password);
+        const passwordsMatch = await bcrypt.compare(rawPassword, user.password);
         if (!passwordsMatch) {
-          console.warn(`[NextAuth Authorize] Password mismatch for username: "${credentials.username}"`);
+          console.warn(`[NextAuth Authorize] Password mismatch for username: "${rawUsername}"`);
           throw new Error("كلمة المرور غير صحيحة");
         }
+
+        const effectivePermissions = normalizePermissions(user.permissions, user.allowed_sections);
 
         console.log(`[NextAuth Authorize] Successful login for username: "${user.username}" (role: ${user.role})`);
         return {
@@ -59,6 +83,7 @@ export const authOptions: NextAuthOptions = {
           email: user.email,
           job_title: user.job_title,
           preferred_language: user.preferred_language,
+          permissions: Array.isArray(effectivePermissions) ? effectivePermissions : [],
           allowed_sections: Array.isArray(user.allowed_sections) ? user.allowed_sections : null,
         };
       }
@@ -75,7 +100,41 @@ export const authOptions: NextAuthOptions = {
         token.email = user.email;
         token.job_title = user.job_title;
         token.preferred_language = user.preferred_language;
+        token.permissions = Array.isArray(user.permissions) ? user.permissions : [];
         token.allowed_sections = user.allowed_sections ?? null;
+      } else if (!Array.isArray(token.permissions) && (token.id || token.username)) {
+        try {
+          const supabaseAdmin = getSupabaseAdmin();
+          const usernameStr = String(token.username || "").trim();
+          const query = usernameStr
+            ? supabaseAdmin
+                .from('app_users')
+                .select('role, name_ar, name_en, email, job_title, preferred_language, permissions, allowed_sections')
+                .ilike('username', usernameStr.replace(/[%_\\]/g, "\\$&"))
+                .limit(1)
+            : supabaseAdmin
+                .from('app_users')
+                .select('role, name_ar, name_en, email, job_title, preferred_language, permissions, allowed_sections')
+                .eq('id', String(token.id))
+                .limit(1);
+
+          const { data: rows, error } = await query;
+          if (!error && rows && rows.length > 0) {
+            const dbUser = rows[0];
+            token.role = dbUser.role ?? token.role;
+            token.name_ar = dbUser.name_ar ?? token.name_ar;
+            token.name_en = dbUser.name_en ?? token.name_en;
+            token.email = dbUser.email ?? token.email;
+            token.job_title = dbUser.job_title ?? token.job_title;
+            token.preferred_language = dbUser.preferred_language ?? token.preferred_language;
+            token.permissions = normalizePermissions(dbUser.permissions, dbUser.allowed_sections);
+            token.allowed_sections = Array.isArray(dbUser.allowed_sections)
+              ? dbUser.allowed_sections
+              : token.allowed_sections ?? null;
+          }
+        } catch {
+          // Non-fatal fallback; SectionPermissionsProvider also fetches live permissions
+        }
       }
 
       // Handle client-side session update
@@ -84,6 +143,7 @@ export const authOptions: NextAuthOptions = {
         if (session.name_en !== undefined) token.name_en = session.name_en;
         if (session.email !== undefined) token.email = session.email;
         if (session.preferred_language !== undefined) token.preferred_language = session.preferred_language;
+        if (session.permissions !== undefined) token.permissions = session.permissions;
         if (session.allowed_sections !== undefined) token.allowed_sections = session.allowed_sections;
       }
 
@@ -99,6 +159,7 @@ export const authOptions: NextAuthOptions = {
         session.user.email = token.email as string;
         session.user.job_title = token.job_title as string;
         session.user.preferred_language = token.preferred_language as string;
+        session.user.permissions = Array.isArray(token.permissions) ? token.permissions : [];
         session.user.allowed_sections = (token.allowed_sections as string[] | null | undefined) ?? null;
       }
       return session;

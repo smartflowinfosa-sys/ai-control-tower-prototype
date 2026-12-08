@@ -37,8 +37,9 @@ export const config = {
      * - /api/cron/* (Scheduled Cron endpoints protected by CRON_SECRET)
      * - /_next/static (static chunks)
      * - /_next/image (image optimization)
-     * - static files (.svg, .png, .jpg, .ico, etc.)
+     * - /manifest.json and /favicon.ico
+     * - static files (.svg, .png, .jpg, .ico, .webmanifest, etc.)
      */
-    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico)$).*)",
+    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|_next/static|_next/image|favicon\\.ico|manifest\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)",
   ],
 };

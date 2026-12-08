@@ -3,6 +3,7 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { useSession } from 'next-auth/react';
 import { useRouter } from 'next/navigation';
+import { useSectionPermissions } from '@/components/common/SectionPermissionsContext';
 import type { TeamMeetingRecord } from '@/components/communications/GlobalMeetingBanner';
 import {
   Video,
@@ -242,8 +243,17 @@ export default function CommunicationsClient() {
     setTimeout(() => setErrorMsg(null), 5000);
   };
 
+  const { canAccessSection, permissionsLoaded } = useSectionPermissions();
   const sessionRole = String(session?.user?.role || '').trim().toUpperCase();
   const isAdminOrSuperAdmin = sessionRole === 'ADMIN' || sessionRole === 'SUPERADMIN';
+  const sessionPermissions = Array.isArray(session?.user?.permissions)
+    ? session.user.permissions
+    : [];
+  const canAccessMeetPage =
+    isAdminOrSuperAdmin ||
+    sessionPermissions.includes('meet') ||
+    sessionPermissions.includes('communications') ||
+    canAccessSection('meet');
 
   const parsedExternalEmails = useMemo(
     () => parseExternalEmails(externalEmailsInput),
@@ -926,7 +936,7 @@ export default function CommunicationsClient() {
     )}&su=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
   };
 
-  if (sessionStatus === 'authenticated' && !isAdminOrSuperAdmin) {
+  if (sessionStatus === 'authenticated' && permissionsLoaded && !canAccessMeetPage) {
     return null;
   }
 
@@ -1018,7 +1028,7 @@ export default function CommunicationsClient() {
               {isEditingMyRoom
                 ? 'إغلاق التعديل'
                 : currentUserRecord?.personal_meet_url
-                ? 'تحديث رابط غرفتي / إيميلي'
+                ? 'تحديث رابط Meet / الايميل'
                 : 'حفظ رابط Google Meet الدائم'}
             </span>
           </button>
@@ -1125,9 +1135,6 @@ export default function CommunicationsClient() {
               <Users className="w-5 h-5 text-teal-300" />
               <div>
                 <h2 className="text-base font-extrabold text-white">اختيار المدعوين من فريق العمل</h2>
-                <p className="text-xs text-white/65">
-                  حدد عضواً واحداً أو عدة أعضاء لإرسال دعوة الاجتماع والتذكيرات
-                </p>
               </div>
             </div>
 
@@ -1431,11 +1438,11 @@ export default function CommunicationsClient() {
                     تدوين صوتي مجاني 100%
                   </span>
                 </h2>
-                <p className="text-xs text-white/70">
-                  {activeMinutesMeeting
-                    ? `الاجتماع المرتبط حالياً: ${activeMinutesMeeting.title}`
-                    : 'سجّل حديث الاجتماع صوتياً باللغة العربية أو الصق النص لتوليد محضر اجتماع رسمي منظم'}
-                </p>
+                {activeMinutesMeeting && (
+                  <p className="text-xs text-white/70">
+                    {`الاجتماع المرتبط حالياً: ${activeMinutesMeeting.title}`}
+                  </p>
+                )}
               </div>
             </div>
 

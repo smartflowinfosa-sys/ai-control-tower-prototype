@@ -1,7 +1,15 @@
 import { NextResponse } from 'next/server';
+import { revalidatePath } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import {
+  ALL_MODULE_PERMISSION_KEYS,
+  normalizePermissions,
+  toLegacyAllowedSections,
+  isAdminRole,
+  type ModulePermissionKey,
+} from '@/lib/permissions';
 
 function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
@@ -15,32 +23,77 @@ function isMissingColumnError(err: { code?: string; message?: string } | null): 
   );
 }
 
-const VALID_SECTION_KEYS = new Set([
-  'dashboard',
+const VALID_SECTION_KEYS = new Set<string>([
+  ...ALL_MODULE_PERMISSION_KEYS,
   'reports_quantity',
   'reports_packaging',
   'production',
-  'inventory',
-  'tickets',
   'communications',
-  'suppliers',
 ]);
 
-function sanitizeAllowedSections(raw: unknown): string[] {
+function sanitizeAllowedSections(raw: unknown): ModulePermissionKey[] {
   if (!Array.isArray(raw)) return [];
-  return Array.from(
-    new Set(
-      raw
-        .map((item) => String(item || '').trim())
-        .filter((k) => VALID_SECTION_KEYS.has(k))
+  const filtered = raw.map((item) => String(item || '').trim()).filter((k) => VALID_SECTION_KEYS.has(k));
+  return normalizePermissions(filtered, null);
+}
+
+async function updateUserPermissionsColumns(
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  cleanPermissions: ModulePermissionKey[]
+) {
+  const legacySections = toLegacyAllowedSections(cleanPermissions);
+  // Try updating both `permissions` and `allowed_sections`; fall back cleanly if either column is absent
+  let { data, error } = await supabaseAdmin
+    .from('app_users')
+    .update({ permissions: cleanPermissions, allowed_sections: legacySections })
+    .eq('id', userId)
+    .select(
+      'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions, allowed_sections'
     )
-  );
+    .maybeSingle();
+
+  if (error && isMissingColumnError(error)) {
+    const tryPermsOnly = await supabaseAdmin
+      .from('app_users')
+      .update({ permissions: cleanPermissions })
+      .eq('id', userId)
+      .select(
+        'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions'
+      )
+      .maybeSingle();
+
+    if (!tryPermsOnly.error) {
+      data = tryPermsOnly.data
+        ? ({ ...tryPermsOnly.data, allowed_sections: legacySections } as unknown as typeof data)
+        : null;
+      error = null;
+    } else if (isMissingColumnError(tryPermsOnly.error)) {
+      const tryLegacyOnly = await supabaseAdmin
+        .from('app_users')
+        .update({ allowed_sections: legacySections })
+        .eq('id', userId)
+        .select(
+          'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, allowed_sections'
+        )
+        .maybeSingle();
+
+      data = tryLegacyOnly.data
+        ? ({ ...tryLegacyOnly.data, permissions: cleanPermissions } as unknown as typeof data)
+        : null;
+      error = tryLegacyOnly.error;
+    } else {
+      error = tryPermsOnly.error;
+    }
+  }
+
+  return { data, error };
 }
 
 /**
  * GET /api/users
- * Fetches user accounts from `app_users` including safe communication metadata
- * and `allowed_sections`, excluding password hashes.
+ * Fetches user accounts from `app_users` including safe communication metadata,
+ * `permissions`, and `allowed_sections`, excluding password hashes.
  */
 export async function GET() {
   try {
@@ -49,35 +102,59 @@ export async function GET() {
     let { data, error } = await supabaseAdmin
       .from('app_users')
       .select(
-        'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, allowed_sections'
+        'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions, allowed_sections'
       )
       .order('username', { ascending: true });
 
     if (error && isMissingColumnError(error)) {
-      const fallback = await supabaseAdmin
+      const fallbackWithSections = await supabaseAdmin
         .from('app_users')
-        .select('id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes')
+        .select(
+          'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, allowed_sections'
+        )
         .order('username', { ascending: true });
 
-      if (fallback.error && isMissingColumnError(fallback.error)) {
-        const minimal = await supabaseAdmin
+      if (!fallbackWithSections.error) {
+        data = (fallbackWithSections.data || []).map((u) => ({
+          ...u,
+          permissions: normalizePermissions(null, u.allowed_sections),
+        }));
+        error = null;
+      } else if (isMissingColumnError(fallbackWithSections.error)) {
+        const fallbackWithPerms = await supabaseAdmin
           .from('app_users')
-          .select('id, username, role, name_ar, name_en, job_title')
+          .select(
+            'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions'
+          )
           .order('username', { ascending: true });
-        data = (minimal.data || []).map((u) => ({
-          ...u,
-          email: null,
-          personal_meet_url: null,
-          can_use_ai_minutes: false,
-          allowed_sections: ['inventory'],
-        }));
-        error = minimal.error;
+
+        if (!fallbackWithPerms.error) {
+          data = (fallbackWithPerms.data || []).map((u) => {
+            const perms = normalizePermissions(u.permissions, null);
+            return {
+              ...u,
+              permissions: perms,
+              allowed_sections: toLegacyAllowedSections(perms),
+            };
+          });
+          error = null;
+        } else {
+          const minimal = await supabaseAdmin
+            .from('app_users')
+            .select('id, username, role, name_ar, name_en, job_title')
+            .order('username', { ascending: true });
+          data = (minimal.data || []).map((u) => ({
+            ...u,
+            email: null,
+            personal_meet_url: null,
+            can_use_ai_minutes: false,
+            permissions: ['inventory'],
+            allowed_sections: ['inventory'],
+          }));
+          error = minimal.error;
+        }
       } else {
-        data = (fallback.data || []).map((u) => ({
-          ...u,
-          allowed_sections: ['inventory'],
-        }));
-        error = fallback.error;
+        error = fallbackWithSections.error;
       }
     }
 
@@ -93,10 +170,19 @@ export async function GET() {
       );
     }
 
+    const enrichedUsers = (data || []).map((u: any) => {
+      const effectivePerms = normalizePermissions(u.permissions, u.allowed_sections);
+      return {
+        ...u,
+        permissions: effectivePerms,
+        allowed_sections: effectivePerms,
+      };
+    });
+
     return NextResponse.json(
       {
         success: true,
-        users: data || [],
+        users: enrichedUsers,
       },
       { status: 200 }
     );
@@ -141,10 +227,14 @@ export async function PATCH(req: Request) {
     }
 
     const body = await req.json().catch(() => ({}));
-    const callerRole = String(session.user.role || '').trim().toUpperCase();
-    const isAdmin = callerRole === 'ADMIN' || callerRole === 'SUPERADMIN';
+    const callerRole = String(session.user.role || '').trim();
+    const callerPermissions = normalizePermissions(
+      session.user.permissions,
+      session.user.allowed_sections
+    );
+    const isAdmin = isAdminRole(callerRole) || callerPermissions.includes('users');
 
-    // Batch update of per-user `allowed_sections` (strictly ADMIN / SUPERADMIN only)
+    // Batch update of per-user `permissions` (strictly ADMIN / SUPERADMIN or users-manager)
     if (Array.isArray(body?.permissions_updates)) {
       if (!isAdmin) {
         return NextResponse.json(
@@ -154,16 +244,17 @@ export async function PATCH(req: Request) {
       }
 
       const supabaseAdmin = getSupabaseAdmin();
-      const results: Array<{ id: string; allowed_sections: string[] }> = [];
+      const results: Array<{ id: string; permissions: ModulePermissionKey[]; allowed_sections: ModulePermissionKey[] }> = [];
 
       for (const entry of body.permissions_updates) {
         const uid = String(entry?.id || '').trim();
         if (!uid) continue;
-        const cleanSections = sanitizeAllowedSections(entry?.allowed_sections);
-        const { error: updErr } = await supabaseAdmin
-          .from('app_users')
-          .update({ allowed_sections: cleanSections })
-          .eq('id', uid);
+        const cleanPermissions = sanitizeAllowedSections(entry?.permissions ?? entry?.allowed_sections);
+        const { error: updErr } = await updateUserPermissionsColumns(
+          supabaseAdmin,
+          uid,
+          cleanPermissions
+        );
 
         if (updErr) {
           return NextResponse.json(
@@ -171,9 +262,13 @@ export async function PATCH(req: Request) {
             { status: 500 }
           );
         }
-        results.push({ id: uid, allowed_sections: cleanSections });
+        results.push({ id: uid, permissions: cleanPermissions, allowed_sections: cleanPermissions });
       }
 
+      revalidatePath('/');
+      revalidatePath('/inventory');
+      revalidatePath('/suppliers');
+      revalidatePath('/communications');
       return NextResponse.json({ success: true, updated: results });
     }
 
@@ -228,14 +323,42 @@ export async function PATCH(req: Request) {
       updatePayload.can_use_ai_minutes = Boolean(body.can_use_ai_minutes);
     }
 
-    if (body.allowed_sections !== undefined) {
+    if (body.permissions !== undefined || body.allowed_sections !== undefined) {
       if (!isAdmin) {
         return NextResponse.json(
           { success: false, error: 'فقط المدير (Admin) يمكنه تعديل صلاحيات الأقسام للمستخدمين' },
           { status: 403 }
         );
       }
-      updatePayload.allowed_sections = sanitizeAllowedSections(body.allowed_sections);
+      const cleanPermissions = sanitizeAllowedSections(body.permissions ?? body.allowed_sections);
+      if (Object.keys(updatePayload).length === 0 && targetUserId) {
+        const supabaseAdmin = getSupabaseAdmin();
+        const { data: permUser, error: permErr } = await updateUserPermissionsColumns(
+          supabaseAdmin,
+          targetUserId,
+          cleanPermissions
+        );
+        if (permErr) {
+          return NextResponse.json(
+            { success: false, error: `تعذر تحديث صلاحيات المستخدم: ${permErr.message}` },
+            { status: 500 }
+          );
+        }
+        revalidatePath('/');
+        revalidatePath('/inventory');
+        revalidatePath('/suppliers');
+        revalidatePath('/communications');
+        return NextResponse.json({
+          success: true,
+          user: {
+            ...(permUser || { id: targetUserId }),
+            permissions: cleanPermissions,
+            allowed_sections: cleanPermissions,
+          },
+        });
+      }
+      updatePayload.permissions = cleanPermissions;
+      updatePayload.allowed_sections = toLegacyAllowedSections(cleanPermissions);
     }
 
     if (Object.keys(updatePayload).length === 0) {
@@ -250,7 +373,7 @@ export async function PATCH(req: Request) {
     if (targetUserId) {
       query = query.eq('id', targetUserId);
     } else {
-      query = query.eq('username', targetUsername);
+      query = query.ilike('username', targetUsername.replace(/[%_\\]/g, '\\$&'));
     }
 
     const { data, error } = await query
@@ -258,6 +381,27 @@ export async function PATCH(req: Request) {
         'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, allowed_sections'
       )
       .maybeSingle();
+
+    if (error && isMissingColumnError(error)) {
+      const cleanPayload = { ...updatePayload };
+      delete cleanPayload.permissions;
+      delete cleanPayload.allowed_sections;
+      let retryQuery = supabaseAdmin.from('app_users').update(cleanPayload);
+      if (targetUserId) {
+        retryQuery = retryQuery.eq('id', targetUserId);
+      } else {
+        retryQuery = retryQuery.ilike('username', targetUsername.replace(/[%_\\]/g, '\\$&'));
+      }
+      const retryRes = await retryQuery
+        .select('id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes')
+        .maybeSingle();
+      if (!retryRes.error) {
+        return NextResponse.json({
+          success: true,
+          user: retryRes.data || { id: targetUserId || targetUsername, username: targetUsername, ...cleanPayload },
+        });
+      }
+    }
 
     if (error) {
       if (isMissingColumnError(error)) {

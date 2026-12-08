@@ -19,17 +19,20 @@ import {
   Loader2,
   Save,
   Users,
+  Pencil,
 } from "lucide-react";
+import {
+  ALL_MODULE_PERMISSIONS,
+  ALL_MODULE_PERMISSION_KEYS,
+  ModulePermissionKey,
+  normalizePermissions,
+  getPermissionKeyForPath,
+  getHrefForPermissionKey,
+  isAdminRole,
+  getFirstAllowedHref,
+} from "@/lib/permissions";
 
-export type SectionKey =
-  | "dashboard"
-  | "reports_quantity"
-  | "reports_packaging"
-  | "production"
-  | "inventory"
-  | "tickets"
-  | "communications"
-  | "suppliers";
+export type SectionKey = ModulePermissionKey;
 
 export interface SystemSectionDef {
   key: SectionKey;
@@ -37,52 +40,22 @@ export interface SystemSectionDef {
   href: string;
 }
 
-export const ALL_SYSTEM_SECTIONS: SystemSectionDef[] = [
-  { key: "dashboard", labelAr: "الرئيسية (Dashboard)", href: "/" },
-  { key: "reports_quantity", labelAr: "فاتورة الكمية", href: "/operations/quantity" },
-  { key: "reports_packaging", labelAr: "التغليف", href: "/operations/packaging" },
-  { key: "production", labelAr: "الإنتاج (Production)", href: "/production" },
-  { key: "inventory", labelAr: "إدارة المخزون (Inventory)", href: "/inventory" },
-  { key: "tickets", labelAr: "التذاكر والعمليات", href: "/tickets" },
-  { key: "communications", labelAr: "تواصل (Meet)", href: "/communications" },
-  { key: "suppliers", labelAr: "الموردين (Suppliers)", href: "/suppliers" },
-];
-
-const VALID_SECTION_KEY_SET = new Set<string>(ALL_SYSTEM_SECTIONS.map((s) => s.key));
+export const ALL_SYSTEM_SECTIONS: SystemSectionDef[] = ALL_MODULE_PERMISSIONS.map((m) => ({
+  key: m.key,
+  labelAr: m.labelAr,
+  href: m.href,
+}));
 
 export function normalizeAllowedSections(raw: unknown): SectionKey[] {
-  if (!Array.isArray(raw)) return ["inventory"];
-  const filtered = raw
-    .map((item) => String(item || "").trim())
-    .filter((k): k is SectionKey => VALID_SECTION_KEY_SET.has(k));
-  return Array.from(new Set(filtered));
+  return normalizePermissions(raw, null);
 }
 
 export function getSectionKeyForPath(pathname: string | null | undefined): SectionKey | null {
-  const path = String(pathname || "").trim();
-  if (!path || path === "/login" || path.startsWith("/delivery")) return null;
-  if (path === "/" || path === "/dashboard" || path.startsWith("/dashboard/")) return "dashboard";
-  if (path === "/operations/quantity" || path.startsWith("/operations/quantity/")) return "reports_quantity";
-  if (path === "/operations/packaging" || path.startsWith("/operations/packaging/")) return "reports_packaging";
-  if (path === "/operations/inventory" || path.startsWith("/operations/inventory/")) return "inventory";
-  if (path === "/production" || path.startsWith("/production/")) return "production";
-  if (path === "/inventory" || path.startsWith("/inventory/")) return "inventory";
-  if (path === "/tickets" || path.startsWith("/tickets/")) return "tickets";
-  if (path === "/communications" || path.startsWith("/communications/")) return "communications";
-  if (
-    path === "/suppliers" ||
-    path.startsWith("/suppliers/") ||
-    path === "/supplier-discovery" ||
-    path.startsWith("/supplier-discovery/")
-  ) {
-    return "suppliers";
-  }
-  return null;
+  return getPermissionKeyForPath(pathname);
 }
 
 export function getHrefForSectionKey(key: SectionKey): string {
-  const found = ALL_SYSTEM_SECTIONS.find((s) => s.key === key);
-  return found ? found.href : "/inventory";
+  return getHrefForPermissionKey(key);
 }
 
 interface StaffPermissionUser {
@@ -92,7 +65,7 @@ interface StaffPermissionUser {
   name_ar: string | null;
   name_en: string | null;
   job_title: string | null;
-  allowed_sections: SectionKey[];
+  permissions: SectionKey[];
 }
 
 interface SectionPermissionsContextValue {
@@ -104,12 +77,12 @@ interface SectionPermissionsContextValue {
   openPermissionsModal: () => void;
 }
 
-const ALL_KEYS: SectionKey[] = ALL_SYSTEM_SECTIONS.map((s) => s.key);
+const ALL_KEYS: SectionKey[] = ALL_MODULE_PERMISSION_KEYS;
 
 const SectionPermissionsContext = createContext<SectionPermissionsContextValue>({
   isAdminOrSuperAdmin: false,
   permissionsLoaded: false,
-  allowedSections: ["inventory"],
+  allowedSections: [],
   canAccessSection: () => false,
   firstAllowedHref: "/inventory",
   openPermissionsModal: () => {},
@@ -122,18 +95,20 @@ export function useSectionPermissions() {
 export function SectionPermissionsProvider({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { data: session, status: sessionStatus } = useSession();
+  const { data: session, status: sessionStatus, update: updateSession } = useSession();
 
-  const rawRole = String(session?.user?.role || "").trim().toUpperCase();
-  const isAdminOrSuperAdmin = rawRole === "ADMIN" || rawRole === "SUPERADMIN";
+  const rawRole = String(session?.user?.role || "").trim();
+  const isAdminOrSuperAdmin = isAdminRole(rawRole);
 
-  const [userAllowedSections, setUserAllowedSections] = useState<SectionKey[]>(["inventory"]);
+  const [userAllowedSections, setUserAllowedSections] = useState<SectionKey[]>(["inventory", "meet"]);
   const [permissionsLoaded, setPermissionsLoaded] = useState<boolean>(false);
 
   // Admin Permissions Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [staffUsers, setStaffUsers] = useState<StaffPermissionUser[]>([]);
   const [draftPermissions, setDraftPermissions] = useState<Record<string, SectionKey[]>>({});
+  const [editingRowId, setEditingRowId] = useState<string | null>(null);
+  const [savingRowId, setSavingRowId] = useState<string | null>(null);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [modalFeedback, setModalFeedback] = useState<{
@@ -144,7 +119,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
   // Global toast shown briefly after saving permissions
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
-  // Load current logged-in user's allowed_sections from /api/users (live from Supabase)
+  // Load current logged-in user's permissions from /api/users (live from Supabase)
   useEffect(() => {
     if (sessionStatus === "loading") return;
     if (sessionStatus !== "authenticated" || !session?.user) {
@@ -158,9 +133,13 @@ export function SectionPermissionsProvider({ children }: { children: React.React
       return;
     }
 
-    // Seed from JWT immediately if present, then refresh live from DB
-    if (Array.isArray(session.user.allowed_sections)) {
-      setUserAllowedSections(normalizeAllowedSections(session.user.allowed_sections));
+    // Seed from JWT immediately if present, then refresh live from Supabase
+    const initialFromSession = normalizePermissions(
+      session.user.permissions,
+      session.user.allowed_sections
+    );
+    if (initialFromSession.length > 0) {
+      setUserAllowedSections(initialFromSession);
     }
 
     let cancelled = false;
@@ -174,10 +153,10 @@ export function SectionPermissionsProvider({ children }: { children: React.React
           const match = json.users.find(
             (u: { id?: string; username?: string }) =>
               (sId && u.id === sId) ||
-              (sUsername && String(u.username || "").toLowerCase() === sUsername)
+              (sUsername && String(u.username || "").trim().toLowerCase() === sUsername)
           );
           if (match) {
-            setUserAllowedSections(normalizeAllowedSections(match.allowed_sections));
+            setUserAllowedSections(normalizePermissions(match.permissions, match.allowed_sections));
           }
         }
       } catch {
@@ -208,10 +187,8 @@ export function SectionPermissionsProvider({ children }: { children: React.React
   );
 
   const firstAllowedHref = useMemo(() => {
-    if (isAdminOrSuperAdmin) return "/";
-    const firstKey = allowedSections[0] || "inventory";
-    return getHrefForSectionKey(firstKey);
-  }, [isAdminOrSuperAdmin, allowedSections]);
+    return getFirstAllowedHref(rawRole, allowedSections);
+  }, [rawRole, allowedSections]);
 
   // Direct URL route protection for non-admin users
   const currentSectionKey = getSectionKeyForPath(pathname);
@@ -228,11 +205,14 @@ export function SectionPermissionsProvider({ children }: { children: React.React
     }
   }, [isRouteRestricted, firstAllowedHref, pathname, router]);
 
-  // Open Admin Permissions Modal and fetch non-admin staff users
+  const canOpenAdminModal = isAdminOrSuperAdmin || allowedSections.includes("users");
+
+  // Open Admin Permissions Modal and fetch all staff users from Supabase
   const openPermissionsModal = useCallback(async () => {
-    if (!isAdminOrSuperAdmin) return;
+    if (!canOpenAdminModal) return;
     setIsModalOpen(true);
     setModalFeedback(null);
+    setEditingRowId(null);
     setIsLoadingUsers(true);
     try {
       const res = await fetch("/api/users", { cache: "no-store" });
@@ -241,37 +221,39 @@ export function SectionPermissionsProvider({ children }: { children: React.React
         throw new Error(json?.error || "تعذر تحميل قائمة المستخدمين");
       }
 
-      const nonAdmins: StaffPermissionUser[] = json.users
-        .filter((u: { role?: string }) => {
-          const r = String(u.role || "").trim().toUpperCase();
-          return r !== "ADMIN" && r !== "SUPERADMIN";
-        })
-        .map(
-          (u: {
-            id: string;
-            username: string;
-            role?: string;
-            name_ar?: string | null;
-            name_en?: string | null;
-            job_title?: string | null;
-            allowed_sections?: unknown;
-          }) => ({
+      const parsedUsers: StaffPermissionUser[] = json.users.map(
+        (u: {
+          id: string;
+          username: string;
+          role?: string;
+          name_ar?: string | null;
+          name_en?: string | null;
+          job_title?: string | null;
+          permissions?: unknown;
+          allowed_sections?: unknown;
+        }) => {
+          const isAdminUser = isAdminRole(u.role);
+          return {
             id: u.id,
             username: u.username,
             role: String(u.role || "STAFF"),
             name_ar: u.name_ar ?? null,
             name_en: u.name_en ?? null,
             job_title: u.job_title ?? null,
-            allowed_sections: normalizeAllowedSections(u.allowed_sections),
-          })
-        );
+            permissions: isAdminUser
+              ? [...ALL_KEYS]
+              : normalizePermissions(u.permissions, u.allowed_sections),
+          };
+        }
+      );
 
-      setStaffUsers(nonAdmins);
+      setStaffUsers(parsedUsers);
       const initialDraft: Record<string, SectionKey[]> = {};
-      for (const u of nonAdmins) {
-        initialDraft[u.id] = [...u.allowed_sections];
+      for (const u of parsedUsers) {
+        initialDraft[u.id] = [...u.permissions];
       }
       setDraftPermissions(initialDraft);
+      // Expand first non-admin user automatically if helpful, or keep collapsed until "تعديل الصلاحيات" is clicked
     } catch (err: unknown) {
       setModalFeedback({
         type: "error",
@@ -280,7 +262,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
     } finally {
       setIsLoadingUsers(false);
     }
-  }, [isAdminOrSuperAdmin]);
+  }, [canOpenAdminModal]);
 
   const toggleUserSection = (userId: string, key: SectionKey) => {
     setDraftPermissions((prev) => {
@@ -304,13 +286,60 @@ export function SectionPermissionsProvider({ children }: { children: React.React
     if (modalFeedback) setModalFeedback(null);
   };
 
+  const handleSaveSingleUserPermissions = async (targetUser: StaffPermissionUser) => {
+    if (savingRowId || isSaving) return;
+    setSavingRowId(targetUser.id);
+    setModalFeedback(null);
+    try {
+      const nextPerms = draftPermissions[targetUser.id] || [];
+      const res = await fetch("/api/users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: targetUser.id,
+          permissions: nextPerms,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || "تعذر حفظ الصلاحيات في قاعدة البيانات");
+      }
+
+      setStaffUsers((prev) =>
+        prev.map((u) => (u.id === targetUser.id ? { ...u, permissions: nextPerms } : u))
+      );
+
+      if (session?.user?.id === targetUser.id && updateSession) {
+        await updateSession({ permissions: nextPerms, allowed_sections: nextPerms });
+      }
+
+      const display = targetUser.name_ar || targetUser.name_en || targetUser.username;
+      setModalFeedback({
+        type: "success",
+        text: `تم حفظ صلاحيات (${display}) بنجاح.`,
+      });
+      setToastMsg(`تم تحديث صلاحيات (${display}) بنجاح.`);
+      setTimeout(() => setToastMsg(null), 3500);
+      setEditingRowId(null);
+    } catch (err: unknown) {
+      setModalFeedback({
+        type: "error",
+        text: err instanceof Error ? err.message : "تعذر حفظ صلاحيات المستخدم",
+      });
+    } finally {
+      setSavingRowId(null);
+    }
+  };
+
   const handleSavePermissions = async () => {
-    if (isSaving || staffUsers.length === 0) return;
+    const editableUsers = staffUsers.filter((u) => !isAdminRole(u.role));
+    if (isSaving || editableUsers.length === 0) return;
     setIsSaving(true);
     setModalFeedback(null);
     try {
-      const updates = staffUsers.map((u) => ({
+      const updates = editableUsers.map((u) => ({
         id: u.id,
+        permissions: draftPermissions[u.id] || [],
         allowed_sections: draftPermissions[u.id] || [],
       }));
 
@@ -326,18 +355,18 @@ export function SectionPermissionsProvider({ children }: { children: React.React
       }
 
       setStaffUsers((prev) =>
-        prev.map((u) => ({
-          ...u,
-          allowed_sections: draftPermissions[u.id] || [],
-        }))
+        prev.map((u) =>
+          isAdminRole(u.role) ? u : { ...u, permissions: draftPermissions[u.id] || [] }
+        )
       );
 
       setModalFeedback({
         type: "success",
-        text: "تم حفظ صلاحيات الأقسام لجميع المستخدمين بنجاح.",
+        text: "تم حفظ صلاحيات جميع المستخدمين في قاعدة البيانات بنجاح.",
       });
-      setToastMsg("تم حفظ صلاحيات الأقسام للمستخدمين بنجاح.");
+      setToastMsg("تم حفظ صلاحيات المستخدمين بنجاح.");
       setTimeout(() => setToastMsg(null), 4000);
+      setEditingRowId(null);
     } catch (err: unknown) {
       setModalFeedback({
         type: "error",
@@ -381,8 +410,8 @@ export function SectionPermissionsProvider({ children }: { children: React.React
         </div>
       )}
 
-      {/* Admin Section Permissions Modal (ADMIN / SUPERADMIN only) */}
-      {isModalOpen && isAdminOrSuperAdmin && (
+      {/* Admin Users & Permissions Management Modal */}
+      {isModalOpen && canOpenAdminModal && (
         <div
           className="fixed inset-0 z-[140] flex items-center justify-center p-4 bg-black/70 backdrop-blur-md"
           dir="rtl"
@@ -399,10 +428,10 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                 </div>
                 <div>
                   <h2 className="text-lg font-extrabold text-white">
-                    إدارة صلاحيات الأقسام للمستخدمين
+                    إدارة المستخدمين وصلاحيات الأقسام
                   </h2>
                   <p className="text-xs text-white/65 font-medium mt-0.5">
-                    حدد الأقسام الظاهرة والمتاحة لكل مستخدم — الأقسام غير المحددة تختفي تماماً من القائمة الجانبية وتُمنع من الفتح المباشر.
+                    اضغط &quot;تعديل الصلاحيات&quot; بجانب أي مستخدم لتفعيل أو إلغاء وصوله للأقسام وحفظها مباشرة في قاعدة البيانات.
                   </p>
                 </div>
               </div>
@@ -417,7 +446,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
             </div>
 
             {/* Modal Body */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-5">
+            <div className="flex-1 overflow-y-auto p-6 space-y-4">
               {modalFeedback && (
                 <div
                   className={`flex items-center gap-2.5 px-4 py-3 rounded-2xl border text-xs font-bold ${
@@ -443,33 +472,42 @@ export function SectionPermissionsProvider({ children }: { children: React.React
               ) : staffUsers.length === 0 ? (
                 <div className="py-14 text-center rounded-2xl bg-white/[0.03] border border-white/10">
                   <Users size={30} className="mx-auto text-white/40 mb-2" />
-                  <p className="text-sm font-bold text-white/75">
-                    لا يوجد مستخدمون من غير المديرين (Staff) حالياً.
-                  </p>
+                  <p className="text-sm font-bold text-white/75">لا يوجد مستخدمون مسجلون حالياً.</p>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-3.5">
                   {staffUsers.map((user) => {
+                    const isUserAdmin = isAdminRole(user.role);
                     const displayName = user.name_ar || user.name_en || user.username;
-                    const selected = draftPermissions[user.id] || [];
+                    const selected = isUserAdmin ? ALL_KEYS : draftPermissions[user.id] || [];
                     const allSelected = selected.length === ALL_KEYS.length;
+                    const isRowEditing = editingRowId === user.id;
 
                     return (
                       <div
                         key={user.id}
-                        className="rounded-2xl bg-white/[0.04] border border-white/15 p-4 md:p-5 space-y-4"
+                        className="rounded-2xl bg-white/[0.04] border border-white/15 p-4 md:p-5 space-y-4 transition-all"
                       >
-                        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-white/10">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="flex items-center gap-3">
                             <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 flex items-center justify-center font-extrabold text-xs text-white shrink-0">
                               {displayName.slice(0, 2).toUpperCase()}
                             </div>
                             <div>
-                              <div className="text-sm font-extrabold text-white flex items-center gap-2">
+                              <div className="text-sm font-extrabold text-white flex items-center gap-2 flex-wrap">
                                 <span>{displayName}</span>
-                                <span className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-white/75">
+                                <span
+                                  className="text-[11px] font-mono font-bold px-2 py-0.5 rounded-full bg-white/10 border border-white/15 text-white/80"
+                                  dir="ltr"
+                                  lang="en"
+                                >
                                   {selected.length}/{ALL_KEYS.length}
                                 </span>
+                                {user.role && (
+                                  <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-sky-500/15 border border-sky-400/30 text-sky-200">
+                                    {user.role}
+                                  </span>
+                                )}
                               </div>
                               <div className="text-xs text-white/60 font-medium mt-0.5">
                                 {user.job_title || user.role}
@@ -478,49 +516,113 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                             </div>
                           </div>
 
-                          <button
-                            type="button"
-                            onClick={() => toggleAllForUser(user.id)}
-                            className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white/85 transition-colors cursor-pointer"
-                          >
-                            {allSelected ? "إلغاء تحديد الكل" : "تحديد جميع الأقسام"}
-                          </button>
-                        </div>
-
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                          {ALL_SYSTEM_SECTIONS.map((sec) => {
-                            const checked = selected.includes(sec.key);
-                            return (
-                              <label
-                                key={sec.key}
-                                className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
-                                  checked
-                                    ? "bg-sky-500/20 border-sky-300/45 text-white shadow-sm"
-                                    : "bg-black/25 border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white/90"
-                                }`}
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={checked}
-                                  onChange={() => toggleUserSection(user.id, sec.key)}
-                                  className="sr-only"
-                                />
-                                <span
-                                  className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                                    checked
-                                      ? "bg-sky-400 border-sky-300 text-slate-950"
-                                      : "bg-transparent border-white/30"
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {isUserAdmin ? (
+                              <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-bold">
+                                صلاحيات كاملة تلقائياً (Admin)
+                              </span>
+                            ) : (
+                              <>
+                                {!isRowEditing && (
+                                  <div className="hidden sm:flex items-center gap-1 flex-wrap max-w-[340px]">
+                                    {ALL_MODULE_PERMISSIONS.filter((m) => selected.includes(m.key)).map(
+                                      (m) => (
+                                        <span
+                                          key={m.key}
+                                          className="px-2 py-0.5 rounded-lg bg-white/[0.06] border border-white/15 text-[11px] text-slate-200 font-semibold"
+                                        >
+                                          {m.labelAr}
+                                        </span>
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingRowId((prev) => (prev === user.id ? null : user.id))
+                                  }
+                                  className={`px-3.5 py-1.5 rounded-xl border text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer ${
+                                    isRowEditing
+                                      ? "bg-white/15 border-white/30 text-white"
+                                      : "bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/35 text-sky-100"
                                   }`}
                                 >
-                                  {checked && <Check size={12} strokeWidth={3} />}
-                                </span>
-                                <span className="text-xs font-bold leading-snug">
-                                  {sec.labelAr}
-                                </span>
-                              </label>
-                            );
-                          })}
+                                  <Pencil size={13} />
+                                  <span>{isRowEditing ? "إخفاء" : "تعديل الصلاحيات"}</span>
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </div>
+
+                        {!isUserAdmin && isRowEditing && (
+                          <div className="pt-3 border-t border-white/10 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-white/75">
+                                الأقسام المصرح بها لـ ({displayName}):
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => toggleAllForUser(user.id)}
+                                className="px-3 py-1 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] font-bold text-white/85 transition-colors cursor-pointer"
+                              >
+                                {allSelected ? "إلغاء تحديد الكل" : "تحديد جميع الأقسام"}
+                              </button>
+                            </div>
+
+                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                              {ALL_MODULE_PERMISSIONS.map((sec) => {
+                                const checked = selected.includes(sec.key);
+                                return (
+                                  <label
+                                    key={sec.key}
+                                    className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
+                                      checked
+                                        ? "bg-sky-500/20 border-sky-300/45 text-white shadow-sm"
+                                        : "bg-black/25 border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white/90"
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() => toggleUserSection(user.id, sec.key)}
+                                      className="sr-only"
+                                    />
+                                    <span
+                                      className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                        checked
+                                          ? "bg-sky-400 border-sky-300 text-slate-950"
+                                          : "bg-transparent border-white/30"
+                                      }`}
+                                    >
+                                      {checked && <Check size={12} strokeWidth={3} />}
+                                    </span>
+                                    <span className="text-xs font-bold leading-snug">
+                                      {sec.labelAr}
+                                    </span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+
+                            <div className="flex justify-end pt-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleSaveSingleUserPermissions(user)}
+                                disabled={savingRowId === user.id || isSaving}
+                                className="px-4 py-2 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/45 text-emerald-100 text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                {savingRowId === user.id ? (
+                                  <Loader2 size={14} className="animate-spin" />
+                                ) : (
+                                  <Save size={14} />
+                                )}
+                                <span>حفظ صلاحيات {displayName}</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -531,7 +633,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
             {/* Modal Footer */}
             <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-white/15 bg-white/[0.04] shrink-0">
               <span className="text-[11px] text-white/55 font-medium">
-                ملاحظة: حسابات المديرين (ADMIN / SUPERADMIN) تملك صلاحية الوصول الكامل لجميع الأقسام تلقائياً.
+                حسابات المديرين (ADMIN / SUPERADMIN) تملك صلاحية الوصول الكامل لجميع الأقسام تلقائياً.
               </span>
               <div className="flex items-center gap-2.5 shrink-0">
                 <button
@@ -544,7 +646,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                 <button
                   type="button"
                   onClick={handleSavePermissions}
-                  disabled={isSaving || isLoadingUsers || staffUsers.length === 0}
+                  disabled={isSaving || isLoadingUsers || staffUsers.filter((u) => !isAdminRole(u.role)).length === 0}
                   className="px-5 py-2.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/45 text-emerald-100 text-xs font-extrabold transition-all flex items-center gap-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {isSaving ? (
@@ -552,7 +654,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                   ) : (
                     <Save size={15} />
                   )}
-                  <span>حفظ الصلاحيات</span>
+                  <span>حفظ الكل</span>
                 </button>
               </div>
             </div>

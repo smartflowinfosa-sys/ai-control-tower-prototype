@@ -86,13 +86,21 @@ export default function Sidebar() {
   // Check if current user has admin privileges, is inventory, or is staff (strictly after mount to avoid SSR/CSR mismatch)
   const rawRole = activeSession?.user?.role || (activeSession?.user as { role?: string } | undefined)?.role || '';
   const userRole = rawRole.toUpperCase();
-  const isStaff = userRole === 'STAFF';
+  const jobTitleDisplay = (activeSession?.user as { job_title?: string | null } | undefined)?.job_title || '';
   const isInventory = rawRole.toLowerCase() === 'inventory';
+  const isFinance = rawRole.toLowerCase() === 'finance';
   const isSuperAdminOrAdmin = userRole === 'SUPERADMIN' || userRole === 'ADMIN';
+  const canManageUsers = isSuperAdminOrAdmin || canAccessSection('users');
 
-  // Role display badge: Admin, Inventory, or Staff
+  // Role display badge: Admin, Finance, Inventory, or Staff
   const userRoleDisplay = activeSession?.user?.role
-    ? (isSuperAdminOrAdmin ? 'Admin' : isInventory ? 'Inventory' : 'Staff')
+    ? (isSuperAdminOrAdmin
+        ? 'Admin'
+        : isFinance
+        ? (jobTitleDisplay || 'Finance')
+        : isInventory
+        ? 'Inventory'
+        : (jobTitleDisplay || 'Staff'))
     : null;
 
   const allNavItems: NavItem[] = [
@@ -101,14 +109,14 @@ export default function Sidebar() {
       labelKey: 'nav.operations',
       icon: ClipboardList,
       children: [
-        { href: '/operations/quantity', labelKey: 'nav.operationsQuantity', icon: FileText, sectionKey: 'reports_quantity' },
-        { href: '/operations/packaging', labelKey: 'nav.operationsPackaging', icon: PackageCheck, sectionKey: 'reports_packaging' },
+        { href: '/operations/quantity', labelKey: 'nav.operationsQuantity', icon: FileText, sectionKey: 'operations' },
+        { href: '/operations/packaging', labelKey: 'nav.operationsPackaging', icon: PackageCheck, sectionKey: 'operations' },
       ],
     },
-    { href: '/production', labelKey: 'nav.production', icon: ChefHat, sectionKey: 'production' },
+    { href: '/production', labelKey: 'nav.production', icon: ChefHat, sectionKey: 'operations' },
     { href: '/inventory', labelKey: 'nav.inventory', icon: Package, sectionKey: 'inventory' },
     { href: '/tickets', labelKey: 'nav.tickets', icon: Ticket, sectionKey: 'tickets' },
-    { href: '/communications', labelKey: 'nav.communications', icon: Video, sectionKey: 'communications' },
+    { href: '/communications', labelKey: 'nav.communications', icon: Video, sectionKey: 'meet' },
     { href: '/suppliers', labelKey: 'nav.suppliers', icon: Truck, sectionKey: 'suppliers' },
   ];
 
@@ -338,7 +346,7 @@ export default function Sidebar() {
             <span className="w-2.5 h-2.5 rounded-full bg-white animate-pulse" />
           </div>
 
-          {isSuperAdminOrAdmin && (
+          {canManageUsers && (
             <button
               type="button"
               onClick={() => {
@@ -596,8 +604,8 @@ export default function Sidebar() {
             </div>
           )}
 
-          {/* Admin-only User Section Permissions Button */}
-          {isSuperAdminOrAdmin && (
+          {/* Admin-only (or 'users' permission) User Section Permissions Button */}
+          {canManageUsers && (
             <button
               type="button"
               onClick={() => {
