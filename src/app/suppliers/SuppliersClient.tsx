@@ -34,6 +34,7 @@ import {
   updatePurchaseOrderStatus,
   updatePurchaseOrderDetails,
   deletePurchaseOrder,
+  receivePurchaseOrder,
   fetchAllSupplierItems,
   fetchSuppliersForItem,
   SupabasePurchaseOrder,
@@ -1007,15 +1008,9 @@ export default function SuppliersClient({
         }
 
         if (isPaidTransfer && selectedProfileSupplier) {
-          const curOverride =
-            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
-              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
-              : selectedProfileSupplier.manual_balance_due;
-          if (curOverride !== null && curOverride !== undefined) {
-            await persistSupplierManualOverride(selectedProfileSupplier.id, {
-              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanAmount).toFixed(2))),
-            });
-          }
+          await persistSupplierManualOverride(selectedProfileSupplier.id, {
+            manual_balance_due: null,
+          });
         }
         showToast(
           isPaidTransfer
@@ -1168,6 +1163,84 @@ export default function SuppliersClient({
     }
   };
 
+  const syncOpenInstallmentsToTargetBalance = async (
+    supplierId: string,
+    targetDue: number,
+    openRows: SupabasePOPayment[]
+  ) => {
+    const openOpeningRows = openRows.filter(
+      (pay) =>
+        pay.reference_type === 'opening_balance' ||
+        String(pay.title || '').includes('رصيد افتتاحي')
+    );
+    const nonOpeningRows = openRows.filter(
+      (pay) =>
+        pay.reference_type !== 'opening_balance' &&
+        !String(pay.title || '').includes('رصيد افتتاحي')
+    );
+    const nonOpeningSum = Number(
+      nonOpeningRows.reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0).toFixed(2)
+    );
+    const targetOpeningAmt = Number((targetDue - nonOpeningSum).toFixed(2));
+
+    if (targetOpeningAmt >= 0) {
+      if (openOpeningRows.length > 0) {
+        await updatePOPayment(
+          openOpeningRows[0].id,
+          targetOpeningAmt <= 0.005
+            ? { amount: 0, status: 'paid', paid_at: new Date().toISOString() }
+            : { amount: targetOpeningAmt }
+        );
+        for (const extraRow of openOpeningRows.slice(1)) {
+          await updatePOPayment(extraRow.id, {
+            amount: 0,
+            status: 'paid',
+            paid_at: new Date().toISOString(),
+          });
+        }
+      } else if (targetOpeningAmt > 0.005) {
+        await createPOPayment({
+          supplier_id: supplierId,
+          po_number: null,
+          reference_type: 'opening_balance',
+          title: 'رصيد افتتاحي / مستحقات متبقية',
+          amount: targetOpeningAmt,
+          due_date: null,
+          status: 'pending',
+          notes: 'تسوية الرصيد المستحق للمورد',
+        });
+      }
+    } else {
+      for (const row of openOpeningRows) {
+        await updatePOPayment(row.id, {
+          amount: 0,
+          status: 'paid',
+          paid_at: new Date().toISOString(),
+        });
+      }
+      let reductionNeeded = Number((nonOpeningSum - targetDue).toFixed(2));
+      for (const row of nonOpeningRows) {
+        if (reductionNeeded <= 0.005) break;
+        const amt = Number(row.amount) || 0;
+        const cut = Math.min(amt, reductionNeeded);
+        const nextAmt = Math.max(0, Number((amt - cut).toFixed(2)));
+        reductionNeeded = Math.max(0, Number((reductionNeeded - cut).toFixed(2)));
+        await updatePOPayment(
+          row.id,
+          nextAmt <= 0.005
+            ? { amount: 0, status: 'paid', paid_at: new Date().toISOString() }
+            : { amount: nextAmt }
+        );
+      }
+    }
+
+    await persistSupplierManualOverride(supplierId, { manual_balance_due: null });
+    const refreshed = await fetchPOPayments().catch(() => []);
+    if (Array.isArray(refreshed) && refreshed.length > 0) {
+      setPoPayments(refreshed);
+    }
+  };
+
   const handleOpenSettlePaymentModal = (pay: SupabasePOPayment) => {
     setPaymentToSettle(pay);
     setSettleAmountStr(String(pay.amount));
@@ -1178,7 +1251,9 @@ export default function SuppliersClient({
 
   const handleOpenEditPaidPaymentModal = (pay: SupabasePOPayment) => {
     setEditingPaidPayment(pay);
-    setEditPaidTitle(pay.title || '');
+    setEditPaidTitle(
+      (pay.title || '').trim() || (pay.po_number ? `سداد ${pay.po_number}` : 'دفعة مسددة')
+    );
     const isOpening =
       pay.reference_type === 'opening_balance' ||
       String(pay.title || '').includes('رصيد افتتاحي') ||
@@ -1288,10 +1363,8 @@ export default function SuppliersClient({
         .trim()
     );
 
-    if (isNaN(paidAmount) || paidAmount <= 0 || paidAmount > fullRowAmount) {
-      showError(
-        `يرجى إدخال مبلغ مسدد صحيح بين 0.01 و ${toEnglishDigits(fullRowAmount.toLocaleString('en-US'))} ر.س.`
-      );
+    if (isNaN(paidAmount) || paidAmount <= 0) {
+      showError('يرجى إدخال مبلغ مسدد صحيح أكبر من الصفر.');
       return;
     }
 
@@ -1302,6 +1375,7 @@ export default function SuppliersClient({
 
     const cleanPaidAmount = Number(paidAmount.toFixed(2));
     const isPartialSettlement = cleanPaidAmount < fullRowAmount - 0.005;
+    const hasExcessOverRow = cleanPaidAmount > fullRowAmount + 0.005;
 
     setIsSettlingPayment(true);
     try {
@@ -1321,31 +1395,32 @@ export default function SuppliersClient({
 
       const resolvedPaidDate = settlePaidDate || getTodayLocalIso();
       const paidTimestamp = `${resolvedPaidDate}T12:00:00.000Z`;
+      const resolvedSupplierId = paymentToSettle.supplier_id || selectedProfileSupplier?.id || null;
+      const inheritedRefType =
+        paymentToSettle.reference_type ||
+        (String(paymentToSettle.title || '').includes('رصيد افتتاحي') ||
+        String(paymentToSettle.po_number || '').includes('رصيد افتتاحي')
+          ? 'opening_balance'
+          : !paymentToSettle.po_number ||
+            paymentToSettle.po_number === 'دفعة عامة' ||
+            paymentToSettle.po_number === 'بدون أمر شراء'
+          ? 'direct_claim'
+          : 'po');
+      const inheritedPoNumber =
+        inheritedRefType === 'opening_balance' || inheritedRefType === 'direct_claim'
+          ? null
+          : paymentToSettle.po_number;
 
       if (isPartialSettlement) {
         const remainingBalance = Math.max(0, Number((fullRowAmount - cleanPaidAmount).toFixed(2)));
-        const inheritedRefType =
-          paymentToSettle.reference_type ||
-          (String(paymentToSettle.title || '').includes('رصيد افتتاحي') ||
-          String(paymentToSettle.po_number || '').includes('رصيد افتتاحي')
-            ? 'opening_balance'
-            : !paymentToSettle.po_number ||
-              paymentToSettle.po_number === 'دفعة عامة' ||
-              paymentToSettle.po_number === 'بدون أمر شراء'
-            ? 'direct_claim'
-            : 'po');
-        const inheritedPoNumber =
-          inheritedRefType === 'opening_balance' || inheritedRefType === 'direct_claim'
-            ? null
-            : paymentToSettle.po_number;
         const partialNote = paymentToSettle.notes
           ? `${paymentToSettle.notes} — سداد جزئي`
           : 'سداد جزئي';
 
-        // 1. Insert the paid receipt record (`status: 'paid'`) with "سداد جزئي" note & receipt URL
+        // 1. Insert the paid receipt record (`status: 'paid'`) with receipt URL & payment date
         const paidRecord = await createPOPayment({
           po_number: inheritedPoNumber,
-          supplier_id: paymentToSettle.supplier_id || selectedProfileSupplier?.id || null,
+          supplier_id: resolvedSupplierId,
           title: `${paymentToSettle.title} (سداد جزئي)`,
           amount: cleanPaidAmount,
           due_date: paymentToSettle.due_date || paidTimestamp.split('T')[0],
@@ -1359,10 +1434,10 @@ export default function SuppliersClient({
           skipAutoReconcile: true,
         });
 
-        // 2. Immediately UPDATE the existing open due payment row in po_payments to remainingBalance
+        // 2. Simultaneously UPDATE the matching open due payment row in po_payments to remainingBalance
         const updatedUnpaid = await updatePOPayment(
           paymentToSettle.id,
-          remainingBalance <= 0
+          remainingBalance <= 0.005
             ? {
                 amount: 0,
                 status: 'paid',
@@ -1385,7 +1460,7 @@ export default function SuppliersClient({
                     ...p,
                     ...updatedUnpaid,
                     amount: remainingBalance,
-                    ...(remainingBalance <= 0 ? { status: 'paid' as const, paid_at: paidTimestamp } : {}),
+                    ...(remainingBalance <= 0.005 ? { status: 'paid' as const, paid_at: paidTimestamp } : {}),
                   }
                 : p
             ),
@@ -1403,19 +1478,52 @@ export default function SuppliersClient({
         }
 
         if (selectedProfileSupplier) {
-          const curOverride =
-            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
-              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
-              : selectedProfileSupplier.manual_balance_due;
-          if (curOverride !== null && curOverride !== undefined) {
-            await persistSupplierManualOverride(selectedProfileSupplier.id, {
-              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanPaidAmount).toFixed(2))),
-            });
-          }
+          await persistSupplierManualOverride(selectedProfileSupplier.id, {
+            manual_balance_due: null,
+          });
         }
 
         showToast(
           `تم تسجيل سداد جزئي بقيمة ${toEnglishDigits(cleanPaidAmount.toLocaleString('en-US'))} ر.س، والمتبقي (${toEnglishDigits(remainingBalance.toLocaleString('en-US'))} ر.س) مستمر في الدفعات المستحقة${sizeNotice}`
+        );
+      } else if (hasExcessOverRow) {
+        // Paid amount exceeds this single open row: clear this row (`status='paid', amount=0`) and let createPOPayment deduct excess from oldest open rows
+        await updatePOPayment(paymentToSettle.id, {
+          amount: 0,
+          status: 'paid',
+          paid_at: paidTimestamp,
+          notes: paymentToSettle.notes
+            ? `${paymentToSettle.notes} — تمت التسوية`
+            : 'تمت التسوية بالكامل',
+        });
+
+        await createPOPayment({
+          po_number: inheritedPoNumber,
+          supplier_id: resolvedSupplierId,
+          title: paymentToSettle.title,
+          amount: cleanPaidAmount,
+          due_date: paymentToSettle.due_date || paidTimestamp.split('T')[0],
+          status: 'paid',
+          paid_at: paidTimestamp,
+          receipt_url: receiptUrl,
+          reference_type: inheritedRefType,
+          payment_method: settlePaymentMethod || paymentToSettle.payment_method || null,
+          attachment_url: paymentToSettle.attachment_url || null,
+          skipAutoReconcile: false,
+        });
+
+        const refreshed = await fetchPOPayments().catch(() => []);
+        if (Array.isArray(refreshed) && refreshed.length > 0) {
+          setPoPayments(refreshed);
+        }
+        if (selectedProfileSupplier) {
+          await persistSupplierManualOverride(selectedProfileSupplier.id, {
+            manual_balance_due: null,
+          });
+        }
+
+        showToast(
+          `تم تسجيل السداد بقيمة ${toEnglishDigits(cleanPaidAmount.toLocaleString('en-US'))} ر.س وخصمه تلقائياً من الدفعات المستحقة${sizeNotice}`
         );
       } else {
         const updated = await updatePOPayment(paymentToSettle.id, {
@@ -1446,15 +1554,9 @@ export default function SuppliersClient({
         }
 
         if (selectedProfileSupplier) {
-          const curOverride =
-            localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due !== undefined
-              ? localManualOverrides[selectedProfileSupplier.id]?.manual_balance_due
-              : selectedProfileSupplier.manual_balance_due;
-          if (curOverride !== null && curOverride !== undefined) {
-            await persistSupplierManualOverride(selectedProfileSupplier.id, {
-              manual_balance_due: Math.max(0, Number((Number(curOverride) - cleanPaidAmount).toFixed(2))),
-            });
-          }
+          await persistSupplierManualOverride(selectedProfileSupplier.id, {
+            manual_balance_due: null,
+          });
         }
 
         showToast(
@@ -2410,14 +2512,25 @@ export default function SuppliersClient({
 
     setIsCompletingPO(true);
     try {
-      // ONLY update the Purchase Order in public.purchase_orders to status = 'تم الاستلام' with received_quantity = quantity & received_at
-      // DO NOT modify main_stock or current_stock in public.inventory_items or insert into inventory_adjustments
+      // Confirm PO receipt & ensure unpaid/pending installment exists (NEVER touches inventory stock or marks paid)
+      await receivePurchaseOrder(
+        poToComplete.id,
+        receivedUnits,
+        poToComplete.invoiceUrl || '',
+        authUser.displayName,
+        poToComplete.itemId
+      );
       await updatePurchaseOrderDetails({
         po_number: poToComplete.id,
         received_quantity: receivedUnits,
         status: 'تم الاستلام',
         received_at: receivedTimestamp,
       });
+
+      const refreshedPayments = await fetchPOPayments().catch(() => []);
+      if (Array.isArray(refreshedPayments) && refreshedPayments.length > 0) {
+        setPoPayments(refreshedPayments);
+      }
 
       // Immediately update local purchaseOrders state to move order from active tracker to supplier archive
       setPurchaseOrders((prev) =>
@@ -3671,22 +3784,13 @@ export default function SuppliersClient({
             .toFixed(2)
         );
 
-        // 3. المتبقي علينا للمورد = manual override OR exact sum of open rows in "الدفعات المستحقة علينا"
-        // Strictly avoids double-counting archived POs on top of po_payments.
+        // 3. المتبقي علينا للمورد = exact sum of open rows shown in "الدفعات المستحقة علينا"
         const autoCalculatedBalanceOwed = Number(
           fifoUnpaidPayments
             .reduce((sum, pay) => sum + (Number(pay.amount) || 0), 0)
             .toFixed(2)
         );
-
-        const manualBalanceOverride =
-          localManualOverrides[currentSupplierId]?.manual_balance_due !== undefined
-            ? localManualOverrides[currentSupplierId]?.manual_balance_due
-            : sup.manual_balance_due;
-        const remainingBalanceOwed =
-          manualBalanceOverride !== null && manualBalanceOverride !== undefined
-            ? Number(manualBalanceOverride)
-            : autoCalculatedBalanceOwed;
+        const remainingBalanceOwed = autoCalculatedBalanceOwed;
 
         // 1. إجمالي قيمة التعاملات = Total Paid + Remaining Due (reconciles 100% with tables below)
         const totalTransactionsValue = Number(
@@ -3856,80 +3960,15 @@ export default function SuppliersClient({
                             const targetTotal = Number(parsed.toFixed(2));
                             setIsSavingTotalDealings(true);
                             try {
-                              const openOpeningRows = supplierPayments.filter(
-                                (pay) =>
-                                  pay.status !== 'paid' &&
-                                  pay.status !== 'مدفوعة' &&
-                                  (pay.reference_type === 'opening_balance' ||
-                                    String(pay.title || '').includes('رصيد افتتاحي'))
+                              const targetDue = Math.max(
+                                0,
+                                Number((targetTotal - totalPaidAmount).toFixed(2))
                               );
-                              const currentOpenOpeningSum = openOpeningRows.reduce(
-                                (sum, p) => sum + (Number(p.amount) || 0),
-                                0
+                              await syncOpenInstallmentsToTargetBalance(
+                                currentSupplierId,
+                                targetDue,
+                                fifoUnpaidPayments
                               );
-                              const nonOpeningDealingsSum = Number(
-                                (totalTransactionsValue - currentOpenOpeningSum).toFixed(2)
-                              );
-                              const targetOpenOpeningAmount = Number(
-                                (targetTotal - nonOpeningDealingsSum).toFixed(2)
-                              );
-
-                              if (targetOpenOpeningAmount >= 0) {
-                                if (openOpeningRows.length > 0) {
-                                  const primaryRow = openOpeningRows[0];
-                                  await updatePOPayment(
-                                    primaryRow.id,
-                                    targetOpenOpeningAmount <= 0.005
-                                      ? {
-                                          amount: 0,
-                                          status: 'paid',
-                                          paid_at: new Date().toISOString(),
-                                        }
-                                      : { amount: targetOpenOpeningAmount }
-                                  );
-                                  for (const extraRow of openOpeningRows.slice(1)) {
-                                    await updatePOPayment(extraRow.id, {
-                                      amount: 0,
-                                      status: 'paid',
-                                      paid_at: new Date().toISOString(),
-                                    });
-                                  }
-                                } else if (targetOpenOpeningAmount > 0.005) {
-                                  await createPOPayment({
-                                    supplier_id: currentSupplierId,
-                                    po_number: null,
-                                    reference_type: 'opening_balance',
-                                    title: 'رصيد افتتاحي / تسوية إجمالي التعاملات',
-                                    amount: targetOpenOpeningAmount,
-                                    due_date: null,
-                                    status: 'scheduled',
-                                    notes: 'تعديل إجمالي قيمة التعاملات للمورد',
-                                  });
-                                }
-                                await persistSupplierManualOverride(currentSupplierId, {
-                                  manual_balance_due: null,
-                                });
-                              } else {
-                                for (const row of openOpeningRows) {
-                                  await updatePOPayment(row.id, {
-                                    amount: 0,
-                                    status: 'paid',
-                                    paid_at: new Date().toISOString(),
-                                  });
-                                }
-                                const nextManualDue = Math.max(
-                                  0,
-                                  Number((targetTotal - totalPaidAmount).toFixed(2))
-                                );
-                                await persistSupplierManualOverride(currentSupplierId, {
-                                  manual_balance_due: nextManualDue,
-                                });
-                              }
-
-                              const refreshed = await fetchPOPayments().catch(() => []);
-                              if (Array.isArray(refreshed) && refreshed.length > 0) {
-                                setPoPayments(refreshed);
-                              }
                               setIsEditingTotalDealings(false);
                               showToast(
                                 `تم تحديث إجمالي قيمة التعاملات إلى ${toEnglishDigits(targetTotal.toLocaleString('en-US'))} ر.س بنجاح`
@@ -4156,27 +4195,6 @@ export default function SuppliersClient({
                         <span className="text-xs text-rose-200 shrink-0">ر.س</span>
                       </div>
                       <div className="flex items-center gap-1.5 justify-end">
-                        {manualBalanceOverride !== null && manualBalanceOverride !== undefined && (
-                          <button
-                            type="button"
-                            disabled={isSavingManualBalance}
-                            onClick={async () => {
-                              setIsSavingManualBalance(true);
-                              try {
-                                await persistSupplierManualOverride(currentSupplierId, {
-                                  manual_balance_due: null,
-                                });
-                                setIsEditingManualBalance(false);
-                                showToast('تمت إعادة احتساب المتبقي للمورد تلقائياً');
-                              } finally {
-                                setIsSavingManualBalance(false);
-                              }
-                            }}
-                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white/80 border border-white/20 cursor-pointer"
-                          >
-                            تلقائي
-                          </button>
-                        )}
                         <button
                           type="button"
                           onClick={() => setIsEditingManualBalance(false)}
@@ -4197,13 +4215,16 @@ export default function SuppliersClient({
                               showError('يرجى إدخال مبلغ صحيح.');
                               return;
                             }
+                            const targetDue = Number(parsed.toFixed(2));
                             setIsSavingManualBalance(true);
                             try {
-                              await persistSupplierManualOverride(currentSupplierId, {
-                                manual_balance_due: Number(parsed.toFixed(2)),
-                              });
+                              await syncOpenInstallmentsToTargetBalance(
+                                currentSupplierId,
+                                targetDue,
+                                fifoUnpaidPayments
+                              );
                               setIsEditingManualBalance(false);
-                              showToast('تم حفظ رصيد المتبقي علينا للمورد بنجاح');
+                              showToast('تم حفظ رصيد المتبقي علينا للمورد ومزامنة الدفعات المستحقة بنجاح');
                             } finally {
                               setIsSavingManualBalance(false);
                             }
@@ -5569,7 +5590,14 @@ export default function SuppliersClient({
                                           <ExternalLink className="w-3 h-3" />
                                         </a>
                                       ) : (
-                                        <span className="text-white/40 italic">بدون إيصال مرفق</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleOpenEditPaidPaymentModal(pay)}
+                                          className="text-white/55 hover:text-teal-200 underline decoration-dotted text-[11px] cursor-pointer transition-colors"
+                                          title="إرفاق إيصال التحويل"
+                                        >
+                                          بدون إيصال مرفق (+ إرفاق)
+                                        </button>
                                       )}
                                     </td>
                                     <td className="px-4 py-3 text-center">
@@ -7866,10 +7894,16 @@ export default function SuppliersClient({
                 />
                 <input
                   type="file"
-                  accept="image/*,application/pdf"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,image/*,application/pdf"
                   onChange={(e) => setEditPaidReceiptFile(e.target.files?.[0] || null)}
                   className="w-full bg-white/10 border border-white/20 rounded-xl p-2 text-white text-xs file:mr-2.5 file:py-1 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-bold file:bg-teal-500/30 file:text-teal-100 cursor-pointer"
                 />
+                {editPaidReceiptFile && (
+                  <div className="text-[11px] text-emerald-300 font-bold flex items-center gap-1.5 pt-0.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>سيتم رفع الملف ({editPaidReceiptFile.name}) إلى حاوية invoices عند الحفظ</span>
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-2 pt-2">

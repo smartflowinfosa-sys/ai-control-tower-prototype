@@ -1,0 +1,114 @@
+import { toEnglishDigits } from '@/lib/telegramLinking';
+
+export type AutonomyLevel = 'copilot' | 'semi_auto' | 'full_auto';
+
+export interface ZahiAgentSettingsRecord {
+  id: number;
+  autonomy_level: AutonomyLevel;
+  auto_approve_max_amount: number;
+  auto_approve_max_qty: number;
+  updated_by: string | null;
+  updated_at: string;
+}
+
+export interface PendingActionRecord {
+  id: string;
+  chat_id: number;
+  executor_name: string;
+  executor_role: string;
+  action_type: string;
+  payload: Record<string, unknown> | null;
+  status: string;
+  created_at: string;
+}
+
+export interface UnifiedAgentMessage {
+  id: string;
+  user_id?: string | null;
+  chat_id?: number | null;
+  sender: string;
+  channel: string;
+  content: string;
+  attachment_url?: string | null;
+  pending_action_id?: string | null;
+  action_status?: string | null;
+  created_at: string;
+  pending_action?: PendingActionRecord | null;
+}
+
+export function normalizeAutonomyLevel(raw: unknown): AutonomyLevel {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'copilot' || val === 'semi_auto' || val === 'full_auto') {
+    return val;
+  }
+  return 'semi_auto';
+}
+
+export function formatEnglishDateTimeCompact(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const d = new Date(ts);
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const min = String(d.getMinutes()).padStart(2, '0');
+  return `${dd}/${mm} ${hh}:${min}`;
+}
+
+export function describePendingAction(action: PendingActionRecord | null | undefined): string {
+  if (!action) return '';
+  const payload = (action.payload && typeof action.payload === 'object' ? action.payload : {}) as Record<string, unknown>;
+  const customSummary = typeof payload.summary_ar === 'string' ? payload.summary_ar.trim() : '';
+  if (customSummary) return toEnglishDigits(customSummary);
+
+  const actionType = String(action.action_type || '').toLowerCase();
+  const itemCode = String(payload.item_code || payload.inventory_item_code || payload.item_name_ar || '').trim();
+  const qty = payload.quantity ?? payload.delta;
+  const amount = payload.amount ?? payload.total_cost ?? payload.estimated_amount_sar;
+  const supplier = String(payload.supplier_name || '').trim();
+  const poNum = String(payload.po_number || '').trim();
+
+  if (actionType.includes('adjust') || actionType.includes('stock')) {
+    const qtyStr = qty !== undefined ? toEnglishDigits(String(qty)) : '';
+    return `تعديل مخزون${itemCode ? ` (${itemCode})` : ''}${qtyStr ? ` بمقدار ${qtyStr}` : ''}`;
+  }
+  if (actionType.includes('po') || actionType.includes('purchase') || actionType.includes('order')) {
+    const qtyStr = qty !== undefined ? toEnglishDigits(String(qty)) : '';
+    return `أمر شراء${itemCode ? ` ${itemCode}` : ''}${qtyStr ? ` × ${qtyStr}` : ''}${supplier ? ` — ${supplier}` : ''}`;
+  }
+  if (actionType.includes('pay')) {
+    const amtStr = amount !== undefined ? toEnglishDigits(String(amount)) : '';
+    return `توثيق دفعة${poNum ? ` (${poNum})` : ''}${amtStr ? ` بقيمة ${amtStr} ر.س` : ''}`;
+  }
+  return toEnglishDigits(action.action_type || 'عملية تشغيلية');
+}
+
+export function getActionStatusBadgeMeta(status: string | null | undefined): {
+  label: string;
+  classes: string;
+} {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'executed' || s === 'approved' || s === 'completed' || s === 'done') {
+    return {
+      label: 'منفذ',
+      classes: 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200',
+    };
+  }
+  if (s === 'cancelled' || s === 'canceled' || s === 'rejected') {
+    return {
+      label: 'ملغي',
+      classes: 'bg-rose-500/15 border-rose-400/35 text-rose-200',
+    };
+  }
+  if (s === 'failed' || s === 'error') {
+    return {
+      label: 'تعذر التنفيذ',
+      classes: 'bg-rose-500/15 border-rose-400/35 text-rose-200',
+    };
+  }
+  return {
+    label: 'بانتظار الاعتماد',
+    classes: 'bg-amber-500/15 border-amber-400/35 text-amber-200',
+  };
+}

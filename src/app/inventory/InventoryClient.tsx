@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef, useMemo, useCallback, type CSSProperties } from 'react';
-import { SupabaseInventoryItem, SupabaseConsumptionHistoryRow, AppUserSummary, uploadInvoice, batchReceiveInventory, fetchInventoryItems, fetchItemConsumptionHistory, fetchAllItemsConsumption, fetchConsumptionHistoryByDateRange, fetchPurchaseOrders, createPurchaseOrder, fetchSuppliersForItem, fetchAppUsers, SupabasePurchaseOrder } from '@/lib/supabaseService';
+import { SupabaseInventoryItem, SupabaseConsumptionHistoryRow, AppUserSummary, uploadInvoice, receivePurchaseOrder, fetchInventoryItems, fetchItemConsumptionHistory, fetchAllItemsConsumption, fetchConsumptionHistoryByDateRange, fetchPurchaseOrders, createPurchaseOrder, fetchSuppliersForItem, fetchAppUsers, SupabasePurchaseOrder } from '@/lib/supabaseService';
 import { getAuthenticatedPOUser } from '@/lib/poAuth';
 import { initialSuppliers, PurchaseOrder, getSessionPurchaseOrders, addPurchaseOrderToSession } from '@/lib/mockInventoryData';
 import { useLanguage, CATEGORY_TRANSLATIONS, ITEM_NAME_TRANSLATIONS } from '@/components/common/LanguageContext';
@@ -1111,56 +1111,26 @@ export default function InventoryClient({
         invoicePublicUrl = await uploadInvoice(sanitizedInvoiceFile, receivePoId);
       }
 
-      const po = purchaseOrders.find(p => p.id === receivePoId);
-      const supplierName =
-        po?.supplierName ||
-        (po as unknown as { supplier_name?: string })?.supplier_name ||
-        '';
+      const totalExpectedUnits = receivedItems.reduce((sum, row) => {
+        const code = row.itemCode.toUpperCase();
+        const itemMatch = inventoryItems.find((i) => i.item_code.toUpperCase() === code);
+        const cSize =
+          itemMatch?.units_per_carton && Number(itemMatch.units_per_carton) > 0
+            ? Number(itemMatch.units_per_carton)
+            : CARTON_SIZES[code] || 1;
+        return sum + Math.round((Number(row.quantityCartons) || 0) * cSize);
+      }, 0);
 
-      const res = await fetch('/api/inventory/receive', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'po',
-          po_number: receivePoId,
-          supplier_name: supplierName || null,
-          receiver_signature: receiverSignature.trim() || null,
-          invoice_url: invoicePublicUrl || null,
-          items: receivedItems.map(row => ({
-            item_code: row.itemCode,
-            cartons: Number(row.quantityCartons) || 0,
-          })),
-        }),
-      });
-
-      const json = await res.json().catch(() => null);
-      if (!res.ok) {
-        throw new Error(json?.error || `HTTP error ${res.status}`);
-      }
-
-      if (Array.isArray(json?.updatedItems)) {
-        const updatedMap = new Map<string, { main_stock: number; current_stock: number }>();
-        for (const u of json.updatedItems) {
-          if (u?.item_code) {
-            updatedMap.set(String(u.item_code).toUpperCase(), {
-              main_stock: Number(u.main_stock ?? 0),
-              current_stock: Number(u.current_stock ?? 0),
-            });
-          }
-        }
-        setInventoryItems(prev =>
-          prev.map(it => {
-            const match = updatedMap.get(it.item_code.toUpperCase());
-            return match
-              ? {
-                  ...it,
-                  main_stock: match.main_stock,
-                  current_stock: match.current_stock,
-                }
-              : it;
-          })
-        );
-      }
+      // STRICT 3-WAY SEPARATION:
+      // Confirm PO delivery (status='تم الاستلام', signature, invoice_url, pending po_payments)
+      // WITHOUT modifying inventory_items.current_stock or main_stock.
+      await receivePurchaseOrder(
+        receivePoId,
+        totalExpectedUnits,
+        invoicePublicUrl || '',
+        receiverSignature.trim() || authUser.displayName,
+        receivedItems[0]?.itemCode
+      );
 
       setPurchaseOrders(prev =>
         prev.map(p =>
@@ -1168,17 +1138,16 @@ export default function InventoryClient({
             ? {
                 ...p,
                 status: 'تم الاستلام',
-                receiverSignature: receiverSignature.trim(),
+                receiverSignature: receiverSignature.trim() || authUser.displayName,
                 invoiceUrl: invoicePublicUrl,
+                receivedQuantity: totalExpectedUnits,
                 receivedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
               }
             : p
         )
       );
 
-      void refreshLiveInventory();
-
-      const successMsg = json?.message || `تم استلام الطلب #${receivePoId} وتحديث المخزون الرئيسي بنجاح ✅`;
+      const successMsg = `تم تأكيد استلام أمر الشراء #${receivePoId} وحفظ الفاتورة وتثبيت الاستحقاق المالي بنجاح (لإضافة الكميات لرصيد المخزون استخدم «استلام مباشر» أو «تعديل يدوي للمخزون») ✅`;
       setSuccessToast(successMsg);
       setIsReceiveModalOpen(false);
       setInvoiceFile(null);
@@ -4384,6 +4353,11 @@ export default function InventoryClient({
                     </div>
                   </div>
 
+                  {/* Separation Notice Banner */}
+                  <div className="bg-amber-500/10 border border-amber-400/30 rounded-xl p-2.5 text-[11px] font-bold text-amber-200 leading-relaxed">
+                    ملاحظة: تأكيد استلام أمر الشراء يحدّث حالة الطلب إلى &quot;تم الاستلام&quot; ويحفظ الفاتورة والمطالبة المالية غير المدفوعة فقط، ولا يزيد رصيد المخزون تلقائياً (تتم زيادة المخزون يدوياً بعد الفحص من تبويب «استلام مباشر» أو «تعديل يدوي للمخزون»).
+                  </div>
+
                   {/* Consolidated Order Items Matching Table */}
                   <div className="space-y-1.5">
                     <div className="hidden sm:grid grid-cols-12 gap-2 px-3 py-1.5 text-[11px] font-bold text-white/60 border-b border-white/10">
@@ -4391,7 +4365,7 @@ export default function InventoryClient({
                       <div className="col-span-4">الصنف المتوقع بالطلب</div>
                       <div className="col-span-2 text-center">الكمية المطلوبة</div>
                       <div className="col-span-3 text-center">الكمية المستلمة الفعليّة (بالكرتون)</div>
-                      <div className="col-span-2 text-center">الوحدات المضافة (+)</div>
+                      <div className="col-span-2 text-center">إجمالي الوحدات</div>
                     </div>
 
                     {receivedItems.length === 0 ? (
@@ -4477,9 +4451,11 @@ export default function InventoryClient({
                   </div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-400 font-bold">إجمالي الوحدات المضافة (+)</div>
+                  <div className="text-[11px] text-slate-400 font-bold">
+                    {receiveMode === 'direct' ? 'إجمالي الوحدات المضافة (+)' : 'إجمالي وحدات الطلب'}
+                  </div>
                   <div className="text-base font-extrabold font-mono text-emerald-300 mt-0.5" dir="ltr" style={englishNumericStyle}>
-                    +{toEnglishDigits(totalUnits)}
+                    {receiveMode === 'direct' ? `+${toEnglishDigits(totalUnits)}` : toEnglishDigits(totalUnits)}
                   </div>
                 </div>
               </div>
@@ -4495,12 +4471,20 @@ export default function InventoryClient({
                   {isSubmittingReceipt ? (
                     <>
                       <Loader2 className="w-4 h-4 animate-spin text-white" />
-                      <span>جاري إضافة الكميات للمخزون الرئيسي...</span>
+                      <span>
+                        {receiveMode === 'direct'
+                          ? 'جاري إضافة الكميات للمخزون الرئيسي...'
+                          : 'جاري تأكيد استلام أمر الشراء...'}
+                      </span>
                     </>
                   ) : (
                     <>
                       <CheckCircle2 className="w-4 h-4 text-white" />
-                      <span>تأكيد استلام وإضافة المخزون (+)</span>
+                      <span>
+                        {receiveMode === 'direct'
+                          ? 'تأكيد استلام وإضافة المخزون (+)'
+                          : 'تأكيد استلام أمر الشراء فقط'}
+                      </span>
                     </>
                   )}
                 </button>

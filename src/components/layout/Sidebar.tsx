@@ -575,18 +575,6 @@ export default function Sidebar() {
                 </span>
               </button>
 
-              {/* Settings button: Admin-only */}
-              {isSuperAdminOrAdmin && (
-                <button
-                  type="button"
-                  onClick={() => setProfileOpen(false)}
-                  className={`w-full ${isRtl ? 'text-right' : 'text-left'} px-3 py-2 text-xs font-bold hover:bg-white/10 rounded-xl transition-colors flex items-center gap-2 cursor-pointer text-white/80`}
-                >
-                  <span>⚙️</span>
-                  <span>{t('sidebar.agentSettings')}</span>
-                </button>
-              )}
-
               <div className="border-t border-white/20 my-1" />
 
               <button

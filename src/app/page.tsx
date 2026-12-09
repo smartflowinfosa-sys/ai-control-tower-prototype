@@ -61,12 +61,7 @@ function computeAllSuppliersRemainingBalance(
         .toFixed(2)
     );
 
-    const hasManualOverride = sup.manual_balance_due !== null && sup.manual_balance_due !== undefined;
-    const supplierBalance = hasManualOverride
-      ? Math.max(0, Number(sup.manual_balance_due) || 0)
-      : openInstallmentsSum;
-
-    totalRemaining += supplierBalance;
+    totalRemaining += openInstallmentsSum;
   }
 
   // Include any unmatched open rows in po_payments so totals stay reconciled

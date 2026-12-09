@@ -424,7 +424,61 @@ export async function PATCH(req: Request) {
       }
     }
 
+    // Strict 3-Way Separation: When confirming PO receipt ('تم الاستلام'),
+    // ensure an unpaid/pending installment exists in po_payments if not already scheduled,
+    // and NEVER mark the PO financially as 'paid' upon receipt.
+    const nextStatusNorm = String(body.status || '').trim().toLowerCase();
+    const isReceiptConfirm =
+      nextStatusNorm === 'تم الاستلام' ||
+      nextStatusNorm === 'تم الاستلام بنجاح' ||
+      nextStatusNorm === 'received';
+
+    if (isReceiptConfirm) {
+      const { data: existingPayRows } = await supabaseAdmin
+        .from('po_payments')
+        .select('id')
+        .eq('po_number', poNumber)
+        .limit(1);
+
+      if (!existingPayRows || existingPayRows.length === 0) {
+        const { data: poCostRows } = await supabaseAdmin
+          .from('purchase_orders')
+          .select('supplier_id, total_cost, invoice_url')
+          .eq('po_number', poNumber);
+
+        const poRowsArr = Array.isArray(poCostRows) ? poCostRows : [];
+        const totalCost = Number(
+          poRowsArr.reduce((sum, r) => sum + (Number(r.total_cost) || 0), 0).toFixed(2)
+        );
+        const resolvedSupId = poRowsArr.find((r) => r.supplier_id)?.supplier_id || null;
+        const resolvedInvUrl =
+          (typeof optionalCols.invoice_url === 'string' && optionalCols.invoice_url) ||
+          poRowsArr.find((r) => r.invoice_url)?.invoice_url ||
+          null;
+
+        if (totalCost > 0.005) {
+          await supabaseAdmin
+            .from('po_payments')
+            .insert([
+              {
+                po_number: poNumber,
+                supplier_id: resolvedSupId,
+                title: `مستحق أمر شراء (${poNumber})`,
+                amount: totalCost,
+                due_date: null,
+                status: 'pending',
+                notes: 'دفعة مستحقة تلقائياً عند تأكيد استلام الشحنة (غير مدفوعة)',
+                ...(resolvedInvUrl ? { attachment_url: resolvedInvUrl } : {}),
+              },
+            ])
+            .then(() => undefined, () => undefined);
+        }
+      }
+    }
+
     revalidateTag('purchase-orders', 'max');
+    revalidatePath('/');
+    revalidatePath('/suppliers');
     return NextResponse.json({ success: true, purchaseOrder: data });
   } catch (error: unknown) {
     console.error('[PATCH /api/purchase-orders] Error:', error);

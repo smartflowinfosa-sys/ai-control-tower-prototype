@@ -73,7 +73,6 @@ export const translations: Record<Language, Record<string, string>> = {
     'sidebar.openNav': 'فتح القائمة الجانبية',
     'sidebar.closeNav': 'إغلاق القائمة الجانبية',
     'sidebar.mainMenu': 'القائمة الرئيسية',
-    'sidebar.agentSettings': 'إعدادات الوكيل الذكي',
     'sidebar.userProfile': 'الملف الشخصي',
     'sidebar.logout': 'تسجيل الخروج',
 
@@ -282,7 +281,6 @@ export const translations: Record<Language, Record<string, string>> = {
     'sidebar.openNav': 'Open Navigation Menu',
     'sidebar.closeNav': 'Close Navigation Menu',
     'sidebar.mainMenu': 'Main Menu',
-    'sidebar.agentSettings': 'AI Agent Settings',
     'sidebar.userProfile': 'User Profile',
     'sidebar.logout': 'Sign Out',
 

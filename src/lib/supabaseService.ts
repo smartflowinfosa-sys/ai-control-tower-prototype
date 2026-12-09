@@ -687,9 +687,11 @@ export async function uploadInvoice(file: File, poNumber: string): Promise<strin
 
 /**
  * Mark a Purchase Order as received/completed in `public.purchase_orders`.
- * STRICT DATA INTEGRITY RULE:
- * This function ONLY updates `public.purchase_orders` and NEVER modifies `public.inventory_items`
- * (`main_stock`, `production_stock`, `current_stock`) or `public.inventory_adjustments`.
+ * STRICT 3-WAY SEPARATION RULE:
+ * - This function ONLY confirms PO delivery (`status = 'تم الاستلام'`, `receiver_signature`, `invoice_url`).
+ * - It MUST NEVER modify or increase `public.inventory_items.current_stock` or `main_stock`.
+ * - It ensures an unpaid/pending installment exists in `public.po_payments` (if not already scheduled)
+ *   and NEVER marks a PO as financially `'paid'` upon receipt.
  */
 export async function receivePurchaseOrder(
   poNumber: string,
@@ -698,7 +700,6 @@ export async function receivePurchaseOrder(
   signature?: string,
   itemCode?: string
 ): Promise<{ success: boolean; newStock: number; itemCode: string }> {
-  // Support both (poNumber, receivedQty, invoiceUrl, signature, itemCode) and legacy (poNumber, receivedQty, invoiceUrl, itemCode, signature)
   let actualSignature = signature;
   let targetItemCode = itemCode;
 
@@ -716,18 +717,16 @@ export async function receivePurchaseOrder(
     actualSignature = itemCode;
   }
 
-  // Audit log for traceability
   console.info(`[RECEIVING AUDIT] PO: ${poNumber} | Qty: ${receivedQty} | Signed by: ${actualSignature || 'N/A'} | Invoice: ${invoiceUrl}`);
 
-  // 1. Resolve corresponding item code and supplier_id
   const sessionPO = getSessionPurchaseOrders().find(p => p.id === poNumber);
   if (!targetItemCode && sessionPO?.itemId) {
     targetItemCode = sessionPO.itemId;
   }
 
   let supplierId = sessionPO?.supplier_id || sessionPO?.supplierId;
+  let poTotalCost = Number(sessionPO?.totalCost || 0);
 
-  // If supplier_id not set on sessionPO, look up supplier by name from suppliers table
   if (!supplierId && sessionPO?.supplierName) {
     try {
       const { data: matchedSup } = await supabase
@@ -741,60 +740,96 @@ export async function receivePurchaseOrder(
     } catch {
       // ignore
     }
-
-    if (!supplierId) {
-      const sName = sessionPO.supplierName.trim();
-      if (sName.includes('الصندوق')) supplierId = '11111111-1111-1111-1111-111111111111';
-      else if (sName.includes('مزايا')) supplierId = '22222222-2222-2222-2222-222222222222';
-      else if (sName.includes('كميت')) supplierId = '33333333-3333-3333-3333-333333333333';
-      else if (sName.includes('الوسام')) supplierId = '44444444-4444-4444-4444-444444444444';
-    }
   }
 
-  // Try checking purchase_orders table if it exists in Supabase
+  // Query purchase_orders by po_number to resolve supplier_id, item_code, and total_cost
   try {
-    const { data: poRow } = await supabase
+    const { data: poRows } = await supabase
       .from('purchase_orders')
-      .select('item_id, item_code, supplier_id')
-      .eq('id', poNumber)
-      .maybeSingle();
-    if (!targetItemCode && (poRow?.item_code || poRow?.item_id)) {
-      targetItemCode = poRow.item_code || poRow.item_id;
-    }
-    if (!supplierId && poRow?.supplier_id) {
-      supplierId = poRow.supplier_id;
+      .select('po_number, inventory_item_code, supplier_id, total_cost')
+      .eq('po_number', poNumber);
+    if (Array.isArray(poRows) && poRows.length > 0) {
+      const firstRow = poRows[0];
+      if (!targetItemCode && firstRow?.inventory_item_code) {
+        targetItemCode = firstRow.inventory_item_code;
+      }
+      if (!supplierId && firstRow?.supplier_id) {
+        supplierId = firstRow.supplier_id;
+      }
+      const dbSum = poRows.reduce((s, r) => s + (Number(r.total_cost) || 0), 0);
+      if (dbSum > 0) {
+        poTotalCost = Number(dbSum.toFixed(2));
+      }
     }
   } catch {
-    // purchase_orders table query optional
+    // optional lookup
   }
 
-  // 2. Update purchase_orders table: set status to "تم الاستلام", and store invoiceUrl, signature, and supplier_id
+  // 1. Update Purchase Order delivery confirmation in public.purchase_orders (NO stock modifications)
+  const receivedAtIso = new Date().toISOString();
+  const cleanQty = Math.max(0, Math.round(Number(receivedQty) || 0));
+
   try {
-    const poPayload: Record<string, any> = {
-      status: 'تم الاستلام',
-      invoice_url: invoiceUrl,
-      receiver_signature: actualSignature || null,
-    };
-
-    const { error: poErr } = await supabase
-      .from('purchase_orders')
-      .update(poPayload)
-      .eq('po_number', poNumber);
-
-    if (poErr) {
-      console.warn('purchase_orders table update notice:', poErr.message);
+    if (typeof window !== 'undefined') {
+      const res = await fetch('/api/purchase-orders', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          po_number: poNumber,
+          status: 'تم الاستلام',
+          invoice_url: invoiceUrl || null,
+          receiver_signature: actualSignature || null,
+          ...(cleanQty > 0 ? { received_quantity: cleanQty } : {}),
+          received_at: receivedAtIso,
+        }),
+      });
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        console.warn('PATCH /api/purchase-orders warning:', errJson?.error || res.status);
+      }
+    } else {
+      await supabase
+        .from('purchase_orders')
+        .update({
+          status: 'تم الاستلام',
+          invoice_url: invoiceUrl || null,
+          receiver_signature: actualSignature || null,
+          ...(cleanQty > 0 ? { received_quantity: cleanQty } : {}),
+          received_at: receivedAtIso,
+        })
+        .eq('po_number', poNumber);
     }
   } catch (err) {
     console.warn('purchase_orders table update exception:', err);
   }
 
-  // Synchronize in-memory session purchase orders with explicit status and supplier_id
+  // 2. Ensure an unpaid/pending installment exists in public.po_payments if not already scheduled
+  // NEVER mark a PO as financially 'paid' upon receipt confirmation.
+  try {
+    const existingPayments = await fetchPOPayments({ po_number: poNumber }).catch(() => []);
+    if (existingPayments.length === 0 && poTotalCost > 0.005) {
+      await createPOPayment({
+        po_number: poNumber,
+        supplier_id: supplierId || null,
+        title: `مستحق أمر شراء (${poNumber})`,
+        amount: Number(poTotalCost.toFixed(2)),
+        due_date: null,
+        status: 'pending',
+        notes: 'دفعة مستحقة تلقائياً عند تأكيد استلام الشحنة (غير مدفوعة)',
+        attachment_url: invoiceUrl || null,
+      });
+    }
+  } catch (payErr) {
+    console.warn('receivePurchaseOrder pending installment check warning:', payErr);
+  }
+
+  // Synchronize in-memory session purchase orders
   updateSessionPurchaseOrder(poNumber, {
     status: 'تم الاستلام',
-    receivedQuantity: Number(receivedQty),
-    invoiceUrl,
+    receivedQuantity: cleanQty,
+    invoiceUrl: invoiceUrl || undefined,
     receiverSignature: actualSignature,
-    receivedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
+    receivedAt: receivedAtIso,
     ...(supplierId ? { supplier_id: supplierId, supplierId } : {}),
   });
 
@@ -807,18 +842,15 @@ export async function receivePurchaseOrder(
           supplier_id: supplierId,
           supplierId,
           invoiceUrl,
-          receivedQuantity: Number(receivedQty),
+          receivedQuantity: cleanQty,
         },
       })
     );
   }
 
-  // STRICT DATA INTEGRITY RULE:
-  // Do NOT update public.inventory_items or insert into public.inventory_adjustments from PO receipt.
-  // Stock additions are performed manually from the Inventory module after physical inspection.
   return {
     success: true,
-    newStock: Number(receivedQty) || 0,
+    newStock: 0,
     itemCode: targetItemCode || '',
   };
 }
@@ -828,88 +860,31 @@ export interface BatchReceivedItemInput {
   quantityCartons: number;
 }
 
+/**
+ * Legacy wrapper preserved for signature compatibility.
+ * Strictly follows 3-way separation: confirms PO delivery without modifying inventory stock.
+ */
 export async function batchReceiveInventory(
   receivedItems: BatchReceivedItemInput[],
   poNumber?: string,
   invoiceUrl?: string,
   signature?: string
 ): Promise<{ success: boolean; updatedItems: { itemCode: string; addedUnits: number; newStock: number }[] }> {
-  const updatedItems: { itemCode: string; addedUnits: number; newStock: number }[] = [];
-  const nowIso = new Date().toISOString();
-
-  for (const item of receivedItems) {
-    const code = item.itemCode.toUpperCase();
-    const cartons = Number(item.quantityCartons) || 0;
-    if (cartons <= 0) continue;
-    const cSize = CARTON_SIZES[code] || 1;
-    const addedUnits = cartons * cSize;
-
-    let finalStock = addedUnits;
-    try {
-      const { data: cur } = await supabase
-        .from('inventory_items')
-        .select('item_code, current_stock')
-        .eq('item_code', code)
-        .maybeSingle();
-
-      if (cur) {
-        finalStock = (Number(cur.current_stock) || 0) + addedUnits;
-        const { error: err1 } = await supabase
-          .from('inventory_items')
-          .update({
-            current_stock: finalStock,
-            last_restock_date: nowIso,
-          })
-          .eq('item_code', code);
-        if (err1) {
-          await supabase
-            .from('inventory_items')
-            .update({ current_stock: finalStock })
-            .eq('item_code', code);
-        }
-      }
-    } catch (e) {
-      console.warn(`Error updating stock for ${code}:`, e);
-    }
-    updatedItems.push({ itemCode: code, addedUnits, newStock: finalStock });
-  }
-
-  // Update PO if provided
+  const totalCartons = receivedItems.reduce(
+    (sum, item) => sum + (Number(item.quantityCartons) || 0),
+    0
+  );
   if (poNumber) {
-    try {
-      await supabase
-        .from('purchase_orders')
-        .update({
-          status: 'تم الاستلام',
-          receiver_signature: signature || null,
-          invoice_url: invoiceUrl || null,
-        })
-        .eq('po_number', poNumber);
-    } catch (poErr) {
-      console.warn('purchase_orders table update exception:', poErr);
-    }
-
-    updateSessionPurchaseOrder(poNumber, {
-      status: 'تم الاستلام',
-      invoiceUrl: invoiceUrl || undefined,
-      receiverSignature: signature,
-      receivedAt: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-    });
-
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent('purchase_order_received', {
-          detail: {
-            id: poNumber,
-            poNumber,
-            invoiceUrl,
-          },
-        })
-      );
-    }
+    await receivePurchaseOrder(
+      poNumber,
+      totalCartons,
+      invoiceUrl || '',
+      signature,
+      receivedItems[0]?.itemCode
+    );
   }
 
-  return { success: true, updatedItems };
+  return { success: true, updatedItems: [] };
 }
 
 /**
@@ -1806,8 +1781,9 @@ export async function compressImageInBrowser(
 }
 
 /**
- * Upload a payment receipt (compressed image or PDF) to the `procurement-docs` bucket
- * (falling back to `invoices` if `procurement-docs` hasn't been created yet).
+ * Upload a payment receipt (compressed image or PDF) directly to the `invoices` bucket.
+ * Uses the authenticated server endpoint first to guarantee upload reliability regardless of browser RLS,
+ * with direct Supabase storage (`invoices` bucket) fallback.
  */
 export async function uploadProcurementReceipt(
   rawFile: File,
@@ -1820,32 +1796,37 @@ export async function uploadProcurementReceipt(
   const isImage = processedFile.type.startsWith('image/');
   const ext = isImage ? 'jpg' : 'pdf';
   const safeRandom = Math.random().toString(36).substring(7);
-  const filePath = `receipt-${cleanPo}-${Date.now()}-${safeRandom}.${ext}`;
+  const filePath = `receipts/receipt-${cleanPo}-${Date.now()}-${safeRandom}.${ext}`;
 
-  // Try uploading to 'procurement-docs' bucket first
-  let bucketName = 'procurement-docs';
-  let { data, error } = await supabase.storage
-    .from(bucketName)
-    .upload(filePath, processedFile, {
-      contentType: processedFile.type || (isImage ? 'image/jpeg' : 'application/pdf'),
-      upsert: false,
-    });
-
-  // Fallback to 'invoices' bucket if 'procurement-docs' bucket does not exist yet
-  if (error) {
-    bucketName = 'invoices';
-    const retry = await supabase.storage
-      .from(bucketName)
-      .upload(filePath, processedFile, {
-        contentType: processedFile.type || (isImage ? 'image/jpeg' : 'application/pdf'),
-        upsert: false,
+  if (typeof window !== 'undefined') {
+    try {
+      const formData = new FormData();
+      formData.append('file', processedFile);
+      formData.append('poNumber', cleanPo);
+      const apiRes = await fetch('/api/po-payments/upload-receipt', {
+        method: 'POST',
+        body: formData,
       });
-    data = retry.data;
-    error = retry.error;
+      const apiJson = await apiRes.json().catch(() => null);
+      if (apiRes.ok && apiJson?.publicUrl) {
+        return {
+          publicUrl: String(apiJson.publicUrl),
+          compressedSizeKB,
+        };
+      }
+    } catch {
+      // fall through to direct client upload
+    }
   }
 
+  const { data, error } = await supabase.storage
+    .from('invoices')
+    .upload(filePath, processedFile, {
+      contentType: processedFile.type || (isImage ? 'image/jpeg' : 'application/pdf'),
+      upsert: true,
+    });
+
   if (error) {
-    // Graceful Data URL fallback if neither storage bucket is configured yet so user flow isn't blocked
     if (typeof window !== 'undefined' && processedFile.size <= 350 * 1024) {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
@@ -1855,11 +1836,11 @@ export async function uploadProcurementReceipt(
       });
       return { publicUrl: dataUrl, compressedSizeKB };
     }
-    throw new Error(`تعذر رفع إيصال السداد إلى التخزين: ${error.message}`);
+    throw new Error(`تعذر رفع إيصال السداد إلى حاوية invoices: ${error.message}`);
   }
 
   const targetPath = data?.path || filePath;
-  const { data: publicUrlData } = supabase.storage.from(bucketName).getPublicUrl(targetPath);
+  const { data: publicUrlData } = supabase.storage.from('invoices').getPublicUrl(targetPath);
   return {
     publicUrl: publicUrlData.publicUrl,
     compressedSizeKB,

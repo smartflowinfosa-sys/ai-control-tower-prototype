@@ -60,6 +60,16 @@ export async function POST(req: NextRequest) {
     }
 
     const mode = body.mode === 'po' ? 'po' : 'direct';
+    if (mode === 'po') {
+      return NextResponse.json(
+        {
+          error:
+            'فصل المسارات (3-Way Separation): تأكيد استلام أمر الشراء لا يعدّل المخزون تلقائياً. يرجى تأكيد الاستلام من شاشة الطلبات، ثم إضافة الكميات للمخزون يدوياً بعد الفحص.',
+        },
+        { status: 400 }
+      );
+    }
+
     const poNumber = typeof body.po_number === 'string' ? body.po_number.trim() : '';
     const supplierName = typeof body.supplier_name === 'string' ? body.supplier_name.trim() : '';
     const invoiceNumber =
@@ -67,11 +77,6 @@ export async function POST(req: NextRequest) {
     const extraNotes = typeof body.notes === 'string' ? body.notes.trim() : '';
     const receiverSignature =
       typeof body.receiver_signature === 'string' ? body.receiver_signature.trim() : '';
-    const invoiceUrl = typeof body.invoice_url === 'string' ? body.invoice_url.trim() : '';
-    const completedStatus =
-      typeof body.completed_status === 'string' && body.completed_status.trim()
-        ? body.completed_status.trim()
-        : 'مكتمل';
 
     const rawItems = Array.isArray(body.items) ? (body.items as ReceiveItemInput[]) : [];
 
@@ -252,7 +257,7 @@ export async function POST(req: NextRequest) {
         item_code: code,
         adjustment_type: 'add',
         quantity: incomingUnits,
-        reason: mode === 'po' && poNumber ? 'استلام أمر شراء' : 'استلام مخزون مباشر',
+        reason: 'استلام مخزون مباشر',
         notes: noteParts.join(' | '),
         reference_id: invoiceNumber || poNumber || null,
         employee_name: receiverSignature || actor.actorName || 'أيمن',
@@ -267,27 +272,6 @@ export async function POST(req: NextRequest) {
 
       if (logErr) {
         console.warn('[POST /api/inventory/receive] Failed to insert into manual_adjustments_log:', logErr.message);
-      }
-    }
-
-    // If linked to an existing Purchase Order, mark PO as completed/received
-    if (mode === 'po' && poNumber) {
-      try {
-        const updatePayload: Record<string, unknown> = {
-          status: completedStatus,
-        };
-        if (receiverSignature || actor.actorName) {
-          updatePayload.receiver_signature = receiverSignature || actor.actorName;
-        }
-        if (invoiceUrl) {
-          updatePayload.invoice_url = invoiceUrl;
-        }
-        await supabaseAdmin
-          .from('purchase_orders')
-          .update(updatePayload)
-          .eq('po_number', poNumber);
-      } catch (poErr) {
-        console.warn('[POST /api/inventory/receive] Failed to update purchase_orders status:', poErr);
       }
     }
 
