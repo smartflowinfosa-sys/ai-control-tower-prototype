@@ -20,6 +20,7 @@ import {
   Save,
   Users,
   Pencil,
+  Send,
 } from "lucide-react";
 import {
   ALL_MODULE_PERMISSIONS,
@@ -31,6 +32,8 @@ import {
   isAdminRole,
   getFirstAllowedHref,
 } from "@/lib/permissions";
+import TelegramLinkSection, { TelegramStatusBadge } from "@/components/common/TelegramLinkSection";
+import { TelegramUserLinkFields, normalizeTelegramFields } from "@/lib/telegramLinking";
 
 export type SectionKey = ModulePermissionKey;
 
@@ -66,6 +69,10 @@ interface StaffPermissionUser {
   name_en: string | null;
   job_title: string | null;
   permissions: SectionKey[];
+  telegram_chat_id: string | null;
+  telegram_username: string | null;
+  telegram_link_code: string | null;
+  telegram_link_expires_at: string | null;
 }
 
 interface SectionPermissionsContextValue {
@@ -231,8 +238,13 @@ export function SectionPermissionsProvider({ children }: { children: React.React
           job_title?: string | null;
           permissions?: unknown;
           allowed_sections?: unknown;
+          telegram_chat_id?: string | number | null;
+          telegram_username?: string | null;
+          telegram_link_code?: string | null;
+          telegram_link_expires_at?: string | null;
         }) => {
           const isAdminUser = isAdminRole(u.role);
+          const telegramFields = normalizeTelegramFields(u as Record<string, unknown>);
           return {
             id: u.id,
             username: u.username,
@@ -243,6 +255,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
             permissions: isAdminUser
               ? [...ALL_KEYS]
               : normalizePermissions(u.permissions, u.allowed_sections),
+            ...telegramFields,
           };
         }
       );
@@ -286,6 +299,21 @@ export function SectionPermissionsProvider({ children }: { children: React.React
     if (modalFeedback) setModalFeedback(null);
   };
 
+  const handleTelegramUpdated = (userId: string, fields: TelegramUserLinkFields) => {
+    setStaffUsers((prev) =>
+      prev.map((u) => (u.id === userId ? { ...u, ...fields } : u))
+    );
+  };
+
+  const handleOpenTelegramForRow = (userId: string) => {
+    setEditingRowId(userId);
+    setTimeout(() => {
+      document
+        .getElementById(`telegram-link-panel-${userId}`)
+        ?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+  };
+
   const handleSaveSingleUserPermissions = async (targetUser: StaffPermissionUser) => {
     if (savingRowId || isSaving) return;
     setSavingRowId(targetUser.id);
@@ -305,12 +333,34 @@ export function SectionPermissionsProvider({ children }: { children: React.React
         throw new Error(json?.error || "تعذر حفظ الصلاحيات في قاعدة البيانات");
       }
 
+      const telegramRevoked =
+        Boolean(json?.user?.telegram_revoked) ||
+        (!isAdminRole(targetUser.role) && !nextPerms.includes("telegram_bot"));
+
       setStaffUsers((prev) =>
-        prev.map((u) => (u.id === targetUser.id ? { ...u, permissions: nextPerms } : u))
+        prev.map((u) =>
+          u.id === targetUser.id
+            ? {
+                ...u,
+                permissions: nextPerms,
+                ...(telegramRevoked
+                  ? {
+                      telegram_chat_id: null,
+                      telegram_username: null,
+                      telegram_link_code: null,
+                      telegram_link_expires_at: null,
+                    }
+                  : {}),
+              }
+            : u
+        )
       );
 
-      if (session?.user?.id === targetUser.id && updateSession) {
-        await updateSession({ permissions: nextPerms, allowed_sections: nextPerms });
+      if (session?.user?.id === targetUser.id) {
+        setUserAllowedSections(nextPerms);
+        if (updateSession) {
+          await updateSession({ permissions: nextPerms, allowed_sections: nextPerms });
+        }
       }
 
       const display = targetUser.name_ar || targetUser.name_en || targetUser.username;
@@ -354,11 +404,46 @@ export function SectionPermissionsProvider({ children }: { children: React.React
         throw new Error(json?.error || "تعذر حفظ الصلاحيات في قاعدة البيانات");
       }
 
+      const updatedMap = new Map<string, boolean>();
+      if (Array.isArray(json?.updated)) {
+        for (const item of json.updated) {
+          if (item?.id) updatedMap.set(item.id, Boolean(item.telegram_revoked));
+        }
+      }
+
       setStaffUsers((prev) =>
-        prev.map((u) =>
-          isAdminRole(u.role) ? u : { ...u, permissions: draftPermissions[u.id] || [] }
-        )
+        prev.map((u) => {
+          if (isAdminRole(u.role)) return u;
+          const nextPerms = draftPermissions[u.id] || [];
+          const telegramRevoked =
+            updatedMap.get(u.id) || !nextPerms.includes("telegram_bot");
+          return {
+            ...u,
+            permissions: nextPerms,
+            ...(telegramRevoked
+              ? {
+                  telegram_chat_id: null,
+                  telegram_username: null,
+                  telegram_link_code: null,
+                  telegram_link_expires_at: null,
+                }
+              : {}),
+          };
+        })
       );
+
+      if (session?.user?.id) {
+        const selfUpdate = updates.find((item) => item.id === session.user.id);
+        if (selfUpdate) {
+          setUserAllowedSections(selfUpdate.permissions);
+          if (updateSession) {
+            await updateSession({
+              permissions: selfUpdate.permissions,
+              allowed_sections: selfUpdate.permissions,
+            });
+          }
+        }
+      }
 
       setModalFeedback({
         type: "success",
@@ -431,7 +516,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                     إدارة المستخدمين وصلاحيات الأقسام
                   </h2>
                   <p className="text-xs text-white/65 font-medium mt-0.5">
-                    اضغط &quot;تعديل الصلاحيات&quot; بجانب أي مستخدم لتفعيل أو إلغاء وصوله للأقسام وحفظها مباشرة في قاعدة البيانات.
+                    اضغط &quot;تعديل الصلاحيات&quot; أو &quot;ربط تيليجرام&quot; بجانب أي مستخدم لتحديث وصوله للأقسام أو ربط حسابه ببوت تيليجرام مباشرة.
                   </p>
                 </div>
               </div>
@@ -508,6 +593,11 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                     {user.role}
                                   </span>
                                 )}
+                                <TelegramStatusBadge
+                                  chatId={user.telegram_chat_id}
+                                  telegramUsername={user.telegram_username}
+                                  compact
+                                />
                               </div>
                               <div className="text-xs text-white/60 font-medium mt-0.5">
                                 {user.job_title || user.role}
@@ -518,9 +608,25 @@ export function SectionPermissionsProvider({ children }: { children: React.React
 
                           <div className="flex items-center gap-2 flex-wrap">
                             {isUserAdmin ? (
-                              <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-bold">
-                                صلاحيات كاملة تلقائياً (Admin)
-                              </span>
+                              <>
+                                <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-bold">
+                                  صلاحيات كاملة تلقائياً (Admin)
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setEditingRowId((prev) => (prev === user.id ? null : user.id))
+                                  }
+                                  className={`px-3.5 py-1.5 rounded-xl border text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer ${
+                                    isRowEditing
+                                      ? "bg-white/15 border-white/30 text-white"
+                                      : "bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/35 text-sky-100"
+                                  }`}
+                                >
+                                  <Pencil size={13} />
+                                  <span>{isRowEditing ? "إخفاء" : "ربط تيليجرام"}</span>
+                                </button>
+                              </>
                             ) : (
                               <>
                                 {!isRowEditing && (
@@ -536,6 +642,20 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                       )
                                     )}
                                   </div>
+                                )}
+                                {user.permissions.includes("telegram_bot") && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenTelegramForRow(user.id)}
+                                    className={`px-3 py-1.5 rounded-xl border text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer ${
+                                      user.telegram_chat_id
+                                        ? "bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/35 text-emerald-100"
+                                        : "bg-sky-500/15 hover:bg-sky-500/25 border-sky-400/35 text-sky-100"
+                                    }`}
+                                  >
+                                    <Send size={13} />
+                                    <span>ربط تيليجرام</span>
+                                  </button>
                                 )}
                                 <button
                                   type="button"
@@ -556,71 +676,104 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                           </div>
                         </div>
 
-                        {!isUserAdmin && isRowEditing && (
-                          <div className="pt-3 border-t border-white/10 space-y-3">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-xs font-bold text-white/75">
-                                الأقسام المصرح بها لـ ({displayName}):
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => toggleAllForUser(user.id)}
-                                className="px-3 py-1 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] font-bold text-white/85 transition-colors cursor-pointer"
-                              >
-                                {allSelected ? "إلغاء تحديد الكل" : "تحديد جميع الأقسام"}
-                              </button>
-                            </div>
-
-                            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                              {ALL_MODULE_PERMISSIONS.map((sec) => {
-                                const checked = selected.includes(sec.key);
-                                return (
-                                  <label
-                                    key={sec.key}
-                                    className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
-                                      checked
-                                        ? "bg-sky-500/20 border-sky-300/45 text-white shadow-sm"
-                                        : "bg-black/25 border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white/90"
-                                    }`}
+                        {isRowEditing && (
+                          <div className="pt-3 border-t border-white/10 space-y-4">
+                            {!isUserAdmin && (
+                              <div className="space-y-3">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="text-xs font-bold text-white/75">
+                                    الأقسام المصرح بها لـ ({displayName}):
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleAllForUser(user.id)}
+                                    className="px-3 py-1 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-[11px] font-bold text-white/85 transition-colors cursor-pointer"
                                   >
-                                    <input
-                                      type="checkbox"
-                                      checked={checked}
-                                      onChange={() => toggleUserSection(user.id, sec.key)}
-                                      className="sr-only"
-                                    />
-                                    <span
-                                      className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
-                                        checked
-                                          ? "bg-sky-400 border-sky-300 text-slate-950"
-                                          : "bg-transparent border-white/30"
-                                      }`}
-                                    >
-                                      {checked && <Check size={12} strokeWidth={3} />}
-                                    </span>
-                                    <span className="text-xs font-bold leading-snug">
-                                      {sec.labelAr}
-                                    </span>
-                                  </label>
-                                );
-                              })}
-                            </div>
+                                    {allSelected ? "إلغاء تحديد الكل" : "تحديد جميع الأقسام"}
+                                  </button>
+                                </div>
 
-                            <div className="flex justify-end pt-1">
-                              <button
-                                type="button"
-                                onClick={() => void handleSaveSingleUserPermissions(user)}
-                                disabled={savingRowId === user.id || isSaving}
-                                className="px-4 py-2 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/45 text-emerald-100 text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                              >
-                                {savingRowId === user.id ? (
-                                  <Loader2 size={14} className="animate-spin" />
-                                ) : (
-                                  <Save size={14} />
-                                )}
-                                <span>حفظ صلاحيات {displayName}</span>
-                              </button>
-                            </div>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                                  {ALL_MODULE_PERMISSIONS.map((sec) => {
+                                    const checked = selected.includes(sec.key);
+                                    return (
+                                      <label
+                                        key={sec.key}
+                                        className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl border transition-all cursor-pointer select-none ${
+                                          checked
+                                            ? "bg-sky-500/20 border-sky-300/45 text-white shadow-sm"
+                                            : "bg-black/25 border-white/10 text-white/65 hover:bg-white/[0.06] hover:text-white/90"
+                                        }`}
+                                      >
+                                        <input
+                                          type="checkbox"
+                                          checked={checked}
+                                          onChange={() => toggleUserSection(user.id, sec.key)}
+                                          className="sr-only"
+                                        />
+                                        <span
+                                          className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 transition-colors ${
+                                            checked
+                                              ? "bg-sky-400 border-sky-300 text-slate-950"
+                                              : "bg-transparent border-white/30"
+                                          }`}
+                                        >
+                                          {checked && <Check size={12} strokeWidth={3} />}
+                                        </span>
+                                        <span className="text-xs font-bold leading-snug">
+                                          {sec.labelAr}
+                                        </span>
+                                      </label>
+                                    );
+                                  })}
+                                </div>
+
+                                <div className="flex justify-end pt-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleSaveSingleUserPermissions(user)}
+                                    disabled={savingRowId === user.id || isSaving}
+                                    className="px-4 py-2 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-300/45 text-emerald-100 text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {savingRowId === user.id ? (
+                                      <Loader2 size={14} className="animate-spin" />
+                                    ) : (
+                                      <Save size={14} />
+                                    )}
+                                    <span>حفظ صلاحيات {displayName}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+
+                            {!isUserAdmin &&
+                              !selected.includes("telegram_bot") &&
+                              (user.telegram_chat_id || user.telegram_link_code) && (
+                                <div className="flex items-center gap-2 px-3.5 py-2.5 rounded-xl bg-rose-500/15 border border-rose-400/35 text-rose-200 text-xs font-bold">
+                                  <AlertCircle size={15} className="text-rose-300 shrink-0" />
+                                  <span>
+                                    تنبيه: تم إلغاء تحديد صلاحية Zahi agent — عند الحفظ سيتم إلغاء ربط تيليجرام وحذف كود الربط تلقائياً لهذا المستخدم.
+                                  </span>
+                                </div>
+                              )}
+
+                            {(isUserAdmin ||
+                              selected.includes("telegram_bot") ||
+                              user.permissions.includes("telegram_bot")) && (
+                              <div id={`telegram-link-panel-${user.id}`}>
+                                <TelegramLinkSection
+                                  target={user}
+                                  mode="admin"
+                                  title="ربط Zahi agent (تيليجرام)"
+                                  onUpdated={(fields) => handleTelegramUpdated(user.id, fields)}
+                                  onNotify={(msg) => {
+                                    setModalFeedback({ type: "success", text: msg });
+                                    setToastMsg(msg);
+                                    setTimeout(() => setToastMsg(null), 3500);
+                                  }}
+                                />
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>

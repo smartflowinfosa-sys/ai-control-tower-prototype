@@ -11,16 +11,21 @@ import {
   type ModulePermissionKey,
 } from '@/lib/permissions';
 
+import {
+  isMissingColumnSupabaseError,
+  normalizeTelegramFields,
+} from '@/lib/telegramLinking';
+
 function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
-  if (!err) return false;
-  const code = String(err.code || '').trim();
-  const msg = String(err.message || '');
-  return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    /column .* does not exist/i.test(msg) ||
-    /could not find the .* column/i.test(msg)
-  );
+  return isMissingColumnSupabaseError(err);
+}
+
+function extractMissingCol(message: string): string | null {
+  const m1 = message.match(/column\s+(?:\w+\.)?(\w+)\s+does not exist/i);
+  if (m1?.[1]) return m1[1];
+  const m2 = message.match(/Could not find the '(\w+)' column/i);
+  if (m2?.[1]) return m2[1];
+  return null;
 }
 
 const VALID_SECTION_KEYS = new Set<string>([
@@ -35,6 +40,39 @@ function sanitizeAllowedSections(raw: unknown): ModulePermissionKey[] {
   if (!Array.isArray(raw)) return [];
   const filtered = raw.map((item) => String(item || '').trim()).filter((k) => VALID_SECTION_KEYS.has(k));
   return normalizePermissions(filtered, null);
+}
+
+async function revokeTelegramAccess(
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
+  userId: string
+): Promise<boolean> {
+  const clearPayload: Record<string, null> = {
+    telegram_chat_id: null,
+    telegram_username: null,
+    telegram_link_code: null,
+    telegram_link_expires_at: null,
+  };
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (Object.keys(clearPayload).length === 0) return false;
+    const res = await supabaseAdmin
+      .from('app_users')
+      .update(clearPayload)
+      .eq('id', userId);
+
+    if (!res.error) return true;
+    if (isMissingColumnError(res.error)) {
+      const missingCol = extractMissingCol(res.error.message || '');
+      if (missingCol && missingCol in clearPayload) {
+        delete clearPayload[missingCol];
+        continue;
+      }
+      return false;
+    }
+    console.warn('[PATCH /api/users] Failed clearing Telegram columns:', res.error.message);
+    return false;
+  }
+  return false;
 }
 
 async function updateUserPermissionsColumns(
@@ -87,7 +125,15 @@ async function updateUserPermissionsColumns(
     }
   }
 
-  return { data, error };
+  let telegramRevoked = false;
+  if (!error && !cleanPermissions.includes('telegram_bot')) {
+    const targetRole = (data as { role?: string } | null)?.role;
+    if (!isAdminRole(targetRole)) {
+      telegramRevoked = await revokeTelegramAccess(supabaseAdmin, userId);
+    }
+  }
+
+  return { data, error, telegramRevoked };
 }
 
 /**
@@ -99,63 +145,57 @@ export async function GET() {
   try {
     const supabaseAdmin = getSupabaseAdmin();
 
-    let { data, error } = await supabaseAdmin
-      .from('app_users')
-      .select(
-        'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions, allowed_sections'
-      )
-      .order('username', { ascending: true });
+    const baseCols = ['id', 'username', 'role', 'name_ar', 'name_en', 'job_title'];
+    let optionalCols = [
+      'email',
+      'personal_meet_url',
+      'can_use_ai_minutes',
+      'permissions',
+      'allowed_sections',
+      'telegram_chat_id',
+      'telegram_username',
+      'telegram_link_code',
+      'telegram_link_expires_at',
+    ];
 
-    if (error && isMissingColumnError(error)) {
-      const fallbackWithSections = await supabaseAdmin
+    let data: any[] | null = null;
+    let error: { code?: string; message?: string } | null = null;
+
+    for (let attempt = 0; attempt <= 6; attempt++) {
+      const cols = [...baseCols, ...optionalCols].join(', ');
+      const res = await supabaseAdmin
         .from('app_users')
-        .select(
-          'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, allowed_sections'
-        )
+        .select(cols)
         .order('username', { ascending: true });
 
-      if (!fallbackWithSections.error) {
-        data = (fallbackWithSections.data || []).map((u) => ({
-          ...u,
-          permissions: normalizePermissions(null, u.allowed_sections),
-        }));
-        error = null;
-      } else if (isMissingColumnError(fallbackWithSections.error)) {
-        const fallbackWithPerms = await supabaseAdmin
-          .from('app_users')
-          .select(
-            'id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes, permissions'
-          )
-          .order('username', { ascending: true });
+      data = res.data as any[] | null;
+      error = res.error;
 
-        if (!fallbackWithPerms.error) {
-          data = (fallbackWithPerms.data || []).map((u) => {
-            const perms = normalizePermissions(u.permissions, null);
-            return {
-              ...u,
-              permissions: perms,
-              allowed_sections: toLegacyAllowedSections(perms),
-            };
-          });
-          error = null;
-        } else {
-          const minimal = await supabaseAdmin
-            .from('app_users')
-            .select('id, username, role, name_ar, name_en, job_title')
-            .order('username', { ascending: true });
-          data = (minimal.data || []).map((u) => ({
-            ...u,
-            email: null,
-            personal_meet_url: null,
-            can_use_ai_minutes: false,
-            permissions: ['inventory'],
-            allowed_sections: ['inventory'],
-          }));
-          error = minimal.error;
+      if (!error) break;
+
+      if (isMissingColumnError(error)) {
+        const missingCol = extractMissingCol(error.message || '');
+        if (missingCol && optionalCols.includes(missingCol)) {
+          optionalCols = optionalCols.filter((c) => c !== missingCol);
+          continue;
         }
-      } else {
-        error = fallbackWithSections.error;
+        // Generic fallback: drop telegram cols first, then permissions
+        if (optionalCols.some((c) => c.startsWith('telegram_'))) {
+          optionalCols = optionalCols.filter((c) => !c.startsWith('telegram_'));
+          continue;
+        }
+        if (optionalCols.includes('permissions')) {
+          optionalCols = optionalCols.filter((c) => c !== 'permissions');
+          continue;
+        }
+        if (optionalCols.includes('allowed_sections')) {
+          optionalCols = optionalCols.filter((c) => c !== 'allowed_sections');
+          continue;
+        }
+        optionalCols = [];
+        continue;
       }
+      break;
     }
 
     if (error) {
@@ -172,10 +212,15 @@ export async function GET() {
 
     const enrichedUsers = (data || []).map((u: any) => {
       const effectivePerms = normalizePermissions(u.permissions, u.allowed_sections);
+      const telegramFields = normalizeTelegramFields(u);
       return {
         ...u,
+        email: u.email ?? null,
+        personal_meet_url: u.personal_meet_url ?? null,
+        can_use_ai_minutes: Boolean(u.can_use_ai_minutes),
         permissions: effectivePerms,
         allowed_sections: effectivePerms,
+        ...telegramFields,
       };
     });
 
@@ -244,13 +289,18 @@ export async function PATCH(req: Request) {
       }
 
       const supabaseAdmin = getSupabaseAdmin();
-      const results: Array<{ id: string; permissions: ModulePermissionKey[]; allowed_sections: ModulePermissionKey[] }> = [];
+      const results: Array<{
+        id: string;
+        permissions: ModulePermissionKey[];
+        allowed_sections: ModulePermissionKey[];
+        telegram_revoked: boolean;
+      }> = [];
 
       for (const entry of body.permissions_updates) {
         const uid = String(entry?.id || '').trim();
         if (!uid) continue;
         const cleanPermissions = sanitizeAllowedSections(entry?.permissions ?? entry?.allowed_sections);
-        const { error: updErr } = await updateUserPermissionsColumns(
+        const { error: updErr, telegramRevoked } = await updateUserPermissionsColumns(
           supabaseAdmin,
           uid,
           cleanPermissions
@@ -262,7 +312,12 @@ export async function PATCH(req: Request) {
             { status: 500 }
           );
         }
-        results.push({ id: uid, permissions: cleanPermissions, allowed_sections: cleanPermissions });
+        results.push({
+          id: uid,
+          permissions: cleanPermissions,
+          allowed_sections: cleanPermissions,
+          telegram_revoked: telegramRevoked,
+        });
       }
 
       revalidatePath('/');
@@ -333,7 +388,7 @@ export async function PATCH(req: Request) {
       const cleanPermissions = sanitizeAllowedSections(body.permissions ?? body.allowed_sections);
       if (Object.keys(updatePayload).length === 0 && targetUserId) {
         const supabaseAdmin = getSupabaseAdmin();
-        const { data: permUser, error: permErr } = await updateUserPermissionsColumns(
+        const { data: permUser, error: permErr, telegramRevoked } = await updateUserPermissionsColumns(
           supabaseAdmin,
           targetUserId,
           cleanPermissions
@@ -354,6 +409,15 @@ export async function PATCH(req: Request) {
             ...(permUser || { id: targetUserId }),
             permissions: cleanPermissions,
             allowed_sections: cleanPermissions,
+            telegram_revoked: telegramRevoked,
+            ...(telegramRevoked
+              ? {
+                  telegram_chat_id: null,
+                  telegram_username: null,
+                  telegram_link_code: null,
+                  telegram_link_expires_at: null,
+                }
+              : {}),
           },
         });
       }
@@ -421,9 +485,35 @@ export async function PATCH(req: Request) {
       );
     }
 
+    let telegramRevokedInPatch = false;
+    if (
+      !error &&
+      (body.permissions !== undefined || body.allowed_sections !== undefined)
+    ) {
+      const updatedRole = (data as { role?: string } | null)?.role;
+      const savedPerms = sanitizeAllowedSections(body.permissions ?? body.allowed_sections);
+      if (!isAdminRole(updatedRole) && !savedPerms.includes('telegram_bot')) {
+        const uid = String((data as { id?: string } | null)?.id || targetUserId || '').trim();
+        if (uid) {
+          telegramRevokedInPatch = await revokeTelegramAccess(supabaseAdmin, uid);
+        }
+      }
+    }
+
     return NextResponse.json({
       success: true,
-      user: data,
+      user: {
+        ...data,
+        telegram_revoked: telegramRevokedInPatch,
+        ...(telegramRevokedInPatch
+          ? {
+              telegram_chat_id: null,
+              telegram_username: null,
+              telegram_link_code: null,
+              telegram_link_expires_at: null,
+            }
+          : {}),
+      },
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'تعذر تحديث بيانات المستخدم';

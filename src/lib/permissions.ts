@@ -5,7 +5,8 @@ export type ModulePermissionKey =
   | 'operations'
   | 'tickets'
   | 'meet'
-  | 'users';
+  | 'users'
+  | 'telegram_bot';
 
 export interface ModulePermissionDef {
   key: ModulePermissionKey;
@@ -22,6 +23,7 @@ export const ALL_MODULE_PERMISSIONS: ModulePermissionDef[] = [
   { key: 'tickets', labelAr: 'التذاكر', labelEn: 'Tickets', href: '/tickets' },
   { key: 'meet', labelAr: 'تواصل Meet', labelEn: 'Tawasul Meet', href: '/communications' },
   { key: 'users', labelAr: 'إدارة المستخدمين', labelEn: 'Users Management', href: '/' },
+  { key: 'telegram_bot', labelAr: 'Zahi agent', labelEn: 'Zahi agent', href: '/' },
 ];
 
 export const ALL_MODULE_PERMISSION_KEYS: ModulePermissionKey[] = ALL_MODULE_PERMISSIONS.map(
@@ -45,6 +47,9 @@ const PERMISSION_ALIAS_MAP: Record<string, ModulePermissionKey> = {
   communications: 'meet',
   tawasul: 'meet',
   users: 'users',
+  telegram_bot: 'telegram_bot',
+  telegram: 'telegram_bot',
+  zahi_agent: 'telegram_bot',
 };
 
 export function normalizePermissions(

@@ -3,6 +3,65 @@ import { getServerSession } from "next-auth/next";
 import { authOptions } from "@/lib/auth";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import bcrypt from "bcryptjs";
+import { isMissingColumnSupabaseError, normalizeTelegramFields } from "@/lib/telegramLinking";
+import { normalizePermissions } from "@/lib/permissions";
+
+const BASE_PROFILE_COLS = [
+  "id",
+  "username",
+  "role",
+  "name_ar",
+  "name_en",
+  "email",
+  "job_title",
+  "preferred_language",
+  "created_at",
+];
+const OPTIONAL_PROFILE_COLS = [
+  "permissions",
+  "allowed_sections",
+  "telegram_chat_id",
+  "telegram_username",
+  "telegram_link_code",
+  "telegram_link_expires_at",
+];
+
+function extractMissingProfileCol(message: string): string | null {
+  const m1 = message.match(/column\s+(?:\w+\.)?(\w+)\s+does not exist/i);
+  if (m1?.[1]) return m1[1];
+  const m2 = message.match(/Could not find the '(\w+)' column/i);
+  if (m2?.[1]) return m2[1];
+  return null;
+}
+
+async function runProfileQueryWithColumnFallback(
+  runner: (selectCols: string) => PromiseLike<{ data: unknown; error: { code?: string; message?: string } | null }>
+) {
+  let optional = [...OPTIONAL_PROFILE_COLS];
+  let lastData: Record<string, unknown> | null = null;
+  let lastError: { code?: string; message?: string } | null = null;
+
+  for (let attempt = 0; attempt <= 6; attempt++) {
+    const cols = [...BASE_PROFILE_COLS, ...optional].join(", ");
+    const res = await runner(cols);
+    lastData = (res.data as Record<string, unknown> | null) ?? null;
+    lastError = res.error;
+    if (!lastError) break;
+
+    if (isMissingColumnSupabaseError(lastError)) {
+      const missingCol = extractMissingProfileCol(lastError.message || "");
+      if (missingCol && optional.includes(missingCol)) {
+        optional = optional.filter((c) => c !== missingCol);
+        continue;
+      }
+      optional = [];
+      continue;
+    }
+    break;
+  }
+
+  return { data: lastData, error: lastError };
+}
 
 export async function GET() {
   try {
@@ -12,24 +71,27 @@ export async function GET() {
     }
 
     const supabaseAdmin = getSupabaseAdmin();
-    let query = supabaseAdmin
-      .from("app_users")
-      .select("id, username, role, name_ar, name_en, email, job_title, preferred_language, created_at");
-
-    if (session.user.id) {
-      query = query.eq("id", session.user.id);
-    } else {
-      query = query.ilike("username", String((session.user as any).username || "").trim());
-    }
-
-    const { data: user, error } = await query.single();
+    const { data: user, error } = await runProfileQueryWithColumnFallback((selectCols) => {
+      const q = supabaseAdmin.from("app_users").select(selectCols);
+      return (
+        session.user.id
+          ? q.eq("id", session.user.id)
+          : q.ilike("username", String((session.user as any).username || "").trim())
+      ).single();
+    });
 
     if (error || !user) {
       console.error("[Profile API GET] Error querying user:", error);
       return NextResponse.json({ error: "تعذر العثور على بيانات المستخدم" }, { status: 404 });
     }
 
-    return NextResponse.json({ user });
+    const enrichedUser = {
+      ...user,
+      permissions: normalizePermissions(user.permissions, user.allowed_sections),
+      ...normalizeTelegramFields(user),
+    };
+
+    return NextResponse.json({ user: enrichedUser });
   } catch (error: any) {
     console.error("[Profile API GET] Exception:", error);
     return NextResponse.json({ error: "خطأ في الخادم الداخلي" }, { status: 500 });
@@ -111,17 +173,15 @@ export async function PUT(req: Request) {
     }
 
     const supabaseAdmin = getSupabaseAdmin();
-    let updateQuery = supabaseAdmin.from("app_users").update(updatePayload);
-
-    if (session.user.id) {
-      updateQuery = updateQuery.eq("id", session.user.id);
-    } else {
-      updateQuery = updateQuery.ilike("username", String((session.user as any).username || "").trim());
-    }
-
-    const { data: updatedUser, error: updateError } = await updateQuery
-      .select("id, username, role, name_ar, name_en, email, job_title, preferred_language, created_at")
-      .single();
+    const { data: updatedUser, error: updateError } = await runProfileQueryWithColumnFallback(
+      (selectCols) => {
+        const q = supabaseAdmin.from("app_users").update(updatePayload);
+        const filtered = session.user.id
+          ? q.eq("id", session.user.id)
+          : q.ilike("username", String((session.user as any).username || "").trim());
+        return filtered.select(selectCols).single();
+      }
+    );
 
     if (updateError || !updatedUser) {
       console.error("[Profile API PUT] Supabase update error:", updateError);
@@ -134,7 +194,11 @@ export async function PUT(req: Request) {
     return NextResponse.json({
       success: true,
       message: "تم تحديث الملف الشخصي بنجاح",
-      user: updatedUser,
+      user: {
+        ...updatedUser,
+        permissions: normalizePermissions(updatedUser.permissions, updatedUser.allowed_sections),
+        ...normalizeTelegramFields(updatedUser),
+      },
     });
   } catch (error: any) {
     console.error("[Profile API PUT] Exception:", error);

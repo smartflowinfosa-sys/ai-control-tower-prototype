@@ -20,6 +20,8 @@ import {
   Loader2,
 } from "lucide-react";
 import { useSession, signOut } from "next-auth/react";
+import TelegramLinkSection from "@/components/common/TelegramLinkSection";
+import { normalizePermissions } from "@/lib/permissions";
 
 interface UserProfileModalProps {
   isOpen: boolean;
@@ -54,6 +56,11 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
     email?: string;
     job_title?: string;
     preferred_language?: string;
+    permissions?: string[];
+    telegram_chat_id?: string | null;
+    telegram_username?: string | null;
+    telegram_link_code?: string | null;
+    telegram_link_expires_at?: string | null;
   } | null>(null);
 
   // Load user data whenever modal opens
@@ -82,6 +89,10 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
         email: sessionUser.email || currentUser.email,
         job_title: sessionUser.job_title,
         preferred_language: prefLang,
+        permissions: normalizePermissions(
+          sessionUser.permissions,
+          sessionUser.allowed_sections
+        ),
       });
     }
 
@@ -118,8 +129,20 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
 
   if (!isOpen) return null;
 
-  const rawRole = (userData?.role || (session?.user as any)?.role || "STAFF").toUpperCase();
+  const rawRole = String(
+    userData?.role || (session?.user as any)?.role || "STAFF"
+  )
+    .trim()
+    .toUpperCase();
   const isRoleAdmin = rawRole === "SUPERADMIN" || rawRole === "ADMIN";
+  const effectivePermissions = Array.isArray(userData?.permissions)
+    ? normalizePermissions(userData.permissions, null)
+    : normalizePermissions(
+        (session?.user as any)?.permissions,
+        (session?.user as any)?.allowed_sections
+      );
+  const canUseZahiAgent =
+    isRoleAdmin || effectivePermissions.includes("telegram_bot");
   const simplifiedRoleBadge = isRoleAdmin ? "Admin" : "Staff";
   const currentUsername =
     userData?.username ||
@@ -203,7 +226,7 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
 
       // Update local state
       if (result.user) {
-        setUserData(result.user);
+        setUserData((prev) => ({ ...(prev || {}), ...result.user }));
       }
 
       // Show success notification
@@ -537,6 +560,32 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
                 </div>
               </div>
             </form>
+
+            {/* Self-Service Telegram Bot Linking Card (strictly Admin/SuperAdmin or telegram_bot permission) */}
+            {canUseZahiAgent && (
+              <TelegramLinkSection
+                target={{
+                  id: userData?.id || (session?.user as any)?.id,
+                  username: currentUsername,
+                  telegram_chat_id: userData?.telegram_chat_id ?? null,
+                  telegram_username: userData?.telegram_username ?? null,
+                  telegram_link_code: userData?.telegram_link_code ?? null,
+                  telegram_link_expires_at: userData?.telegram_link_expires_at ?? null,
+                }}
+                mode="self"
+                title="ربط Zahi agent (تيليجرام)"
+                onUpdated={(fields) => {
+                  setUserData((prev) => ({
+                    ...(prev || {}),
+                    ...fields,
+                  }));
+                }}
+                onNotify={(msg) => {
+                  setToastMessage(msg);
+                  setTimeout(() => setToastMessage(null), 3500);
+                }}
+              />
+            )}
           </div>
 
           {/* Modal Footer */}
