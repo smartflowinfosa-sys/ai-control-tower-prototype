@@ -5,6 +5,7 @@ import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import bcrypt from "bcryptjs";
 import { isMissingColumnSupabaseError, normalizeTelegramFields } from "@/lib/telegramLinking";
 import { normalizePermissions } from "@/lib/permissions";
+import { logSessionAuditAction } from "@/lib/auditLog";
 
 const BASE_PROFILE_COLS = [
   "id",
@@ -190,6 +191,18 @@ export async function PUT(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: "auth",
+      action_type: "update",
+      entity_ref: String((updatedUser as { username?: string })?.username || (session.user as { username?: string })?.username || session.user.id || ""),
+      summary_ar: updatePayload.password
+        ? "تحديث الملف الشخصي وتغيير كلمة المرور"
+        : "تحديث بيانات الملف الشخصي",
+      details: {
+        updated_fields: Object.keys(updatePayload).map((k) => (k === "password" ? "password_changed" : k)),
+      },
+    });
 
     return NextResponse.json({
       success: true,

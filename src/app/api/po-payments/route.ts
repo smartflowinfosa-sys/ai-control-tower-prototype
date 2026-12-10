@@ -3,6 +3,7 @@ import { revalidatePath } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 function isMissingTableOrColumn(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
@@ -528,6 +529,27 @@ export async function POST(req: Request) {
       }
     }
 
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'create',
+      entity_ref: po_number || supplier_id || String(data?.id || ''),
+      summary_ar:
+        status === 'paid'
+          ? `توثيق سداد للمورد بمبلغ ${Number(amount.toFixed(2))} ر.س${po_number ? ` (${po_number})` : ''}`
+          : `جدولة دفعة مستحقة للمورد بمبلغ ${Number(amount.toFixed(2))} ر.س${po_number ? ` (${po_number})` : ''}`,
+      details: {
+        payment_id: data?.id ?? null,
+        po_number: po_number || null,
+        supplier_id: supplier_id || null,
+        title,
+        amount: Number(amount.toFixed(2)),
+        status,
+        payment_method: payment_method || null,
+        due_date: due_date || null,
+        reconciled_count: reconciledUpdates.length,
+      },
+    });
+
     revalidatePath('/');
     revalidatePath('/suppliers');
     return NextResponse.json({
@@ -665,6 +687,23 @@ export async function PATCH(req: Request) {
       );
     }
 
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'update',
+      entity_ref: String((data as { po_number?: string } | null)?.po_number || updatePayload.po_number || id),
+      summary_ar:
+        updatePayload.status === 'paid'
+          ? `اعتماد سداد دفعة مورد${updatePayload.amount !== undefined ? ` بمبلغ ${updatePayload.amount} ر.س` : ''}`
+          : `تعديل دفعة مورد${updatePayload.amount !== undefined ? ` إلى ${updatePayload.amount} ر.س` : ''}`,
+      details: {
+        payment_id: id,
+        po_number: (data as { po_number?: string } | null)?.po_number ?? updatePayload.po_number ?? null,
+        supplier_id: (data as { supplier_id?: string } | null)?.supplier_id ?? null,
+        amount: (data as { amount?: number } | null)?.amount ?? updatePayload.amount ?? null,
+        status: (data as { status?: string } | null)?.status ?? updatePayload.status ?? null,
+      },
+    });
+
     revalidatePath('/');
     revalidatePath('/suppliers');
     return NextResponse.json({ success: true, payment: data || { id, ...updatePayload } });
@@ -692,6 +731,12 @@ export async function DELETE(req: Request) {
     }
 
     const supabaseAdmin = getSupabaseAdmin();
+    const { data: existingPayment } = await supabaseAdmin
+      .from('po_payments')
+      .select('id, po_number, supplier_id, title, amount, status')
+      .eq('id', id)
+      .maybeSingle();
+
     const { error } = await supabaseAdmin.from('po_payments').delete().eq('id', id);
 
     if (error && !isMissingTableOrColumn(error)) {
@@ -700,6 +745,20 @@ export async function DELETE(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'delete',
+      entity_ref: String(existingPayment?.po_number || id),
+      summary_ar: `حذف سجل دفعة مورد${existingPayment?.amount != null ? ` (${existingPayment.amount} ر.س)` : ''}`,
+      details: {
+        payment_id: id,
+        po_number: existingPayment?.po_number ?? null,
+        supplier_id: existingPayment?.supplier_id ?? null,
+        amount: existingPayment?.amount ?? null,
+        title: existingPayment?.title ?? null,
+      },
+    });
 
     revalidatePath('/');
     revalidatePath('/suppliers');

@@ -3,6 +3,7 @@ import CredentialsProvider from "next-auth/providers/credentials";
 import bcrypt from "bcryptjs";
 import { getSupabaseAdmin } from "@/lib/supabaseAdmin";
 import { normalizePermissions } from "@/lib/permissions";
+import { logSystemAction } from "@/lib/auditLog";
 
 export const authOptions: NextAuthOptions = {
   providers: [
@@ -71,6 +72,28 @@ export const authOptions: NextAuthOptions = {
         }
 
         const effectivePermissions = normalizePermissions(user.permissions, user.allowed_sections);
+
+        // Update live presence & last login timestamp + log authentication event
+        try {
+          const nowIso = new Date().toISOString();
+          await supabaseAdmin
+            .from('app_users')
+            .update({ last_login_at: nowIso, last_seen_at: nowIso })
+            .eq('id', user.id);
+
+          await logSystemAction({
+            user_id: user.id,
+            username: user.username,
+            employee_name: user.name_ar || user.name_en || user.username,
+            module: 'auth',
+            action_type: 'login',
+            entity_ref: user.username,
+            summary_ar: 'تسجيل دخول إلى النظام',
+            source: 'web',
+          });
+        } catch (presenceErr) {
+          console.warn('[NextAuth Authorize] Presence/audit update skipped:', presenceErr);
+        }
 
         console.log(`[NextAuth Authorize] Successful login for username: "${user.username}" (role: ${user.role})`);
         return {

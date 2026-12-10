@@ -20,6 +20,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { useSession, signOut } from "next-auth/react";
+import { notifyOfflineBeforeSignOut } from "@/components/common/UserPresenceHeartbeat";
 import TelegramLinkSection from "@/components/common/TelegramLinkSection";
 import { normalizePermissions } from "@/lib/permissions";
 
@@ -595,6 +596,7 @@ export default function UserProfileModal({ isOpen, onClose }: UserProfileModalPr
               type="button"
               onClick={() => {
                 onClose();
+                notifyOfflineBeforeSignOut();
                 sessionStorage.removeItem("welcome_toast_shown");
                 signOut({ callbackUrl: "/login" });
               }}

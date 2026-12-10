@@ -10,6 +10,7 @@ import {
   normalizeTelegramFields,
   sanitizeTelegramChatIdInput,
 } from '@/lib/telegramLinking';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 type TelegramAction = 'generate_code' | 'save_chat_id' | 'unlink';
 
@@ -243,6 +244,24 @@ export async function POST(req: Request) {
     }
 
     const normalized = normalizeTelegramFields(updatedRow || workingPayload);
+
+    await logSessionAuditAction(session, {
+      module: 'users',
+      action_type: 'update',
+      entity_ref: String(existingUser.username || existingUser.id),
+      summary_ar:
+        action === 'generate_code'
+          ? `توليد كود ربط تيليجرام للمستخدم (${String(existingUser.username)})`
+          : action === 'save_chat_id'
+          ? `ربط حساب تيليجرام للمستخدم (${String(existingUser.username)})`
+          : `إلغاء ربط تيليجرام للمستخدم (${String(existingUser.username)})`,
+      details: {
+        action,
+        target_user_id: existingUser.id,
+        target_username: existingUser.username,
+        telegram_linked: Boolean(normalized.telegram_chat_id),
+      },
+    });
 
     revalidatePath('/');
     revalidatePath('/communications');

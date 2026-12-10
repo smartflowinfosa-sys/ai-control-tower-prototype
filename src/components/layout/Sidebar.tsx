@@ -32,6 +32,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { useSession, signOut } from 'next-auth/react';
+import { notifyOfflineBeforeSignOut } from '@/components/common/UserPresenceHeartbeat';
 
 interface NavSubItem {
   href: string;
@@ -364,6 +365,7 @@ export default function Sidebar() {
             type="button"
             onClick={() => {
               closeDrawer();
+              notifyOfflineBeforeSignOut();
               sessionStorage.removeItem("welcome_toast_shown");
               signOut({ callbackUrl: "/login" });
             }}
@@ -581,6 +583,7 @@ export default function Sidebar() {
                 type="button"
                 onClick={() => {
                   setProfileOpen(false);
+                  notifyOfflineBeforeSignOut();
                   sessionStorage.removeItem("welcome_toast_shown");
                   signOut({ callbackUrl: "/login" });
                 }}

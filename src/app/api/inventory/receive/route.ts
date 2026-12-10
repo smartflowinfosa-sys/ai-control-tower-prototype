@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
 
@@ -273,6 +274,29 @@ export async function POST(req: NextRequest) {
       if (logErr) {
         console.warn('[POST /api/inventory/receive] Failed to insert into manual_adjustments_log:', logErr.message);
       }
+    }
+
+    for (const upd of updatedItems) {
+      await logSessionAuditAction(session, {
+        fallbackUsername: actor.actorName,
+        fallbackEmployeeName: receiverSignature || actor.actorName,
+        module: 'inventory',
+        action_type: 'adjust',
+        entity_ref: upd.item_code,
+        summary_ar: `استلام مخزون مباشر: ${upd.item_code} (+${upd.incoming_units} وحدة / ${upd.cartons_received} كرتون)`,
+        details: {
+          item_code: upd.item_code,
+          adjustment_type: 'add',
+          qty: upd.incoming_units,
+          cartons: upd.cartons_received,
+          before_stock: upd.main_stock_before,
+          after_stock: upd.main_stock,
+          supplier_name: supplierName || null,
+          invoice_number: invoiceNumber || null,
+          po_number: poNumber || null,
+          notes: extraNotes || null,
+        },
+      });
     }
 
     return NextResponse.json(

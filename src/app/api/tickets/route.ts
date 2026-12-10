@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { supabase } from '@/lib/supabase';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 const DEFAULT_N8N_TICKETS_WEBHOOK_URL =
   'https://n8n.zahi-control-tower.local/webhook/tickets-notification';
@@ -448,6 +449,25 @@ export async function POST(request: NextRequest) {
 
     const [enrichedTicket] = await enrichTickets(db, [insertedTicket as RawTicketRow]);
 
+    await logSessionAuditAction(session, {
+      fallbackUsername: String(sessionUserName || 'موظف العمليات'),
+      fallbackEmployeeName: String(sessionUserName || 'موظف العمليات'),
+      module: 'tickets',
+      action_type: 'create',
+      entity_ref: String(
+        enrichedTicket?.ticket_number ? `#${enrichedTicket.ticket_number}` : enrichedTicket?.subscription_id || enrichedTicket?.id || ''
+      ),
+      summary_ar: `إنشاء تذكرة جديدة #${enrichedTicket?.ticket_number || ''} (${enrichedTicket?.issue_type || 'تذكرة'}) - اشتراك ${enrichedTicket?.subscription_id || ''}`,
+      details: {
+        ticket_id: enrichedTicket?.id ?? null,
+        ticket_number: enrichedTicket?.ticket_number ?? null,
+        subscription_id: enrichedTicket?.subscription_id ?? null,
+        issue_type: enrichedTicket?.issue_type ?? null,
+        priority: enrichedTicket?.priority ?? null,
+        department: enrichedTicket?.assigned_department ?? null,
+      },
+    });
+
     // Asynchronous n8n Webhook Trigger for WhatsApp / Email Automation
     const webhookUrl =
       (process.env.N8N_TICKETS_WEBHOOK_URL || '').trim() ||
@@ -500,6 +520,7 @@ export async function POST(request: NextRequest) {
  */
 export async function PATCH(request: NextRequest) {
   try {
+    const session = await getServerSession(authOptions).catch(() => null);
     let body: Record<string, unknown>;
     try {
       body = await request.json();
@@ -717,6 +738,29 @@ export async function PATCH(request: NextRequest) {
 
     const [enrichedTicket] = await enrichTickets(db, [updatedTicket as RawTicketRow]);
 
+    await logSessionAuditAction(session, {
+      fallbackUsername: resolvedByUsername || String(enrichedTicket?.resolved_by_name || 'موظف العمليات'),
+      fallbackEmployeeName: String(enrichedTicket?.resolved_by_name || resolvedByUsername || 'موظف العمليات'),
+      module: 'tickets',
+      action_type: 'update',
+      entity_ref: String(
+        enrichedTicket?.ticket_number ? `#${enrichedTicket.ticket_number}` : id || ticketNumber || ''
+      ),
+      summary_ar:
+        nextStatus === 'Resolved'
+          ? `إغلاق التذكرة #${enrichedTicket?.ticket_number || id}`
+          : hasStatusChange
+          ? `تغيير حالة التذكرة #${enrichedTicket?.ticket_number || id} إلى ${nextStatus}`
+          : `تعديل بيانات التذكرة #${enrichedTicket?.ticket_number || id}`,
+      details: {
+        ticket_id: enrichedTicket?.id ?? id ?? null,
+        ticket_number: enrichedTicket?.ticket_number ?? ticketNumber ?? null,
+        subscription_id: enrichedTicket?.subscription_id ?? null,
+        status: enrichedTicket?.status ?? nextStatus ?? null,
+        resolution_action: resolutionAction || null,
+      },
+    });
+
     return NextResponse.json(
       {
         success: true,
@@ -800,7 +844,7 @@ export async function DELETE(request: NextRequest) {
       .from('tickets')
       .delete()
       .eq('id', id)
-      .select('id')
+      .select('id, ticket_number, subscription_id')
       .maybeSingle();
 
     if (deleteError) {
@@ -824,6 +868,18 @@ export async function DELETE(request: NextRequest) {
         { status: 404 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: 'tickets',
+      action_type: 'delete',
+      entity_ref: String(deleted.ticket_number ? `#${deleted.ticket_number}` : deleted.id),
+      summary_ar: `حذف التذكرة #${deleted.ticket_number || deleted.id}`,
+      details: {
+        ticket_id: deleted.id,
+        ticket_number: deleted.ticket_number ?? null,
+        subscription_id: deleted.subscription_id ?? null,
+      },
+    });
 
     return NextResponse.json(
       {

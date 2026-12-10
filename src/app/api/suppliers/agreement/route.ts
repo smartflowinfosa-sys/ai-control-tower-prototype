@@ -3,6 +3,7 @@ import { revalidatePath, revalidateTag } from 'next/cache';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 export async function PATCH(req: Request) {
   try {
@@ -95,6 +96,20 @@ export async function PATCH(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      fallbackEmployeeName: updatedBy,
+      module: 'suppliers',
+      action_type: 'update',
+      entity_ref: supplierId,
+      summary_ar: `تحديث بيانات أو اتفاقية المورد (${String((data as { name_ar?: string } | null)?.name_ar || supplierId)})`,
+      details: {
+        supplier_id: supplierId,
+        manual_balance_due: payload.manual_balance_due ?? null,
+        manual_remaining_units: payload.manual_remaining_units ?? null,
+        agreement_updated: payload.agreement_updated_at !== undefined,
+      },
+    });
 
     revalidateTag('suppliers', 'max');
     revalidatePath('/');

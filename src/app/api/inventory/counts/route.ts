@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
 
@@ -162,14 +163,8 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // 2. Calculate variance = actual_counted_units - system_stock_before
+    // 2. Calculate variance = actual_counted_units - system_stock_before (read-only audit)
     const reconciledItems: InventoryCountItemPayload[] = [];
-    const balanceUpdates: Array<{
-      dbItemCode: string;
-      codeUpper: string;
-      newMainStock: number;
-      newCurrentStock: number;
-    }> = [];
 
     for (const rawItem of body.items_data) {
       const rec = (rawItem || {}) as Record<string, unknown>;
@@ -217,15 +212,6 @@ export async function POST(req: NextRequest) {
         system_stock: systemStockBefore,
         variance,
       });
-
-      if (dbItem) {
-        balanceUpdates.push({
-          dbItemCode: dbItem.item_code,
-          codeUpper: code,
-          newMainStock: actualUnits,
-          newCurrentStock: actualUnits + dbItem.production_stock,
-        });
-      }
     }
 
     if (reconciledItems.length === 0) {
@@ -255,44 +241,28 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Update main_stock (and total current_stock = new_main_stock + existing_production_stock)
-    const updatedItems: Array<{
-      item_code: string;
-      main_stock: number;
-      current_stock: number;
-    }> = [];
-
-    for (const upd of balanceUpdates) {
-      const { error: updateErr } = await supabaseAdmin
-        .from('inventory_items')
-        .update({
-          main_stock: upd.newMainStock,
-          current_stock: upd.newCurrentStock,
-        })
-        .eq('item_code', upd.dbItemCode);
-
-      if (updateErr) {
-        return NextResponse.json(
-          {
-            error: `تم حفظ سجل الجرد، لكن تعذر تحديث الرصيد الافتتاحي للصنف (${upd.codeUpper}): ${updateErr.message}`,
-          },
-          { status: 500 }
-        );
-      }
-
-      updatedItems.push({
-        item_code: upd.codeUpper,
-        main_stock: upd.newMainStock,
-        current_stock: upd.newCurrentStock,
-      });
-    }
+    // 4. Strict Read-Only Rule: NEVER update inventory_items balances from stock count routes
+    await logSessionAuditAction(session, {
+      fallbackUsername: actor.username,
+      fallbackEmployeeName: keeperName,
+      module: 'inventory',
+      action_type: 'audit',
+      entity_ref: countDate,
+      summary_ar: `حفظ سجل جرد مخزني (${reconciledItems.length} أصناف) بتاريخ ${countDate} بدون تعديل الأرصدة`,
+      details: {
+        count_date: countDate,
+        warehouse_section: warehouseSection,
+        items_count: reconciledItems.length,
+        notes: notes || null,
+      },
+    });
 
     return NextResponse.json(
       {
         success: true,
         data: insertedCount,
-        updatedItems,
-        message: 'تم اعتماد الجرد وتحديث الرصيد الافتتاحي للمخزون الرئيسي بنجاح ✅',
+        updatedItems: [],
+        message: 'تم حفظ سجل الجرد الرقابي بنجاح دون تعديل أرصدة المخزون ✅',
       },
       { status: 200 }
     );

@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 export async function PATCH(req: Request) {
   try {
@@ -47,6 +48,18 @@ export async function PATCH(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'update',
+      entity_ref: itemCode || String((data as { inventory_item_code?: string } | null)?.inventory_item_code || id || supplierId),
+      summary_ar: `تحديث سعر صنف مورد (${itemCode || (data as { inventory_item_code?: string } | null)?.inventory_item_code || id}) إلى ${parsedPrice} ر.س`,
+      details: {
+        supplier_id: supplierId || (data as { supplier_id?: string } | null)?.supplier_id || null,
+        item_code: itemCode || (data as { inventory_item_code?: string } | null)?.inventory_item_code || null,
+        price: parsedPrice,
+      },
+    });
 
     return NextResponse.json({ success: true, item: data, price: parsedPrice });
   } catch (error: unknown) {
@@ -102,6 +115,18 @@ export async function DELETE(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'delete',
+      entity_ref: itemCode || id || supplierId,
+      summary_ar: `إزالة صنف من قائمة المورد (${itemCode || id})`,
+      details: {
+        id: id || null,
+        supplier_id: supplierId || null,
+        item_code: itemCode || null,
+      },
+    });
 
     return NextResponse.json({ success: true });
   } catch (error: unknown) {

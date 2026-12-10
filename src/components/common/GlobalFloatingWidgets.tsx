@@ -23,6 +23,11 @@ const GlobalMeetingBanner = dynamic(
   { ssr: false }
 );
 
+const UserPresenceHeartbeat = dynamic(
+  () => import("@/components/common/UserPresenceHeartbeat"),
+  { ssr: false }
+);
+
 export default function GlobalFloatingWidgets() {
   const pathname = usePathname();
   if (pathname === "/login" || pathname?.startsWith("/delivery")) {
@@ -31,6 +36,7 @@ export default function GlobalFloatingWidgets() {
 
   return (
     <>
+      <UserPresenceHeartbeat />
       <GlobalMeetingBanner />
       <AIAssistantWidget />
       <VoiceAIAgent />

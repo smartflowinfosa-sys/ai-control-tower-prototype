@@ -6,6 +6,7 @@ import timezone from 'dayjs/plugin/timezone';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { compareItemCodes, STANDARD_ITEM_CODES } from '@/constants/inventoryCodes';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -477,9 +478,11 @@ export async function POST(request: NextRequest) {
 
     // Resolve authenticated employee name securely from active NextAuth session
     let sessionEmployeeName = '';
+    let activeSession: { user?: Record<string, unknown> | null } | null = null;
     try {
       const session = await getServerSession(authOptions);
       if (session?.user) {
+        activeSession = session as { user?: Record<string, unknown> | null };
         const u = session.user as {
           name_ar?: string;
           name_en?: string;
@@ -687,6 +690,17 @@ export async function POST(request: NextRequest) {
 
     // Phase 2: Execute RPC calls in Supabase
     const supabaseAdmin = getSupabaseAdmin();
+    const uniqueItemCodes = Array.from(new Set(validatedItems.map((i) => i.item_code)));
+    const { data: beforeRows } = await supabaseAdmin
+      .from('inventory_items')
+      .select('item_code, current_stock')
+      .in('item_code', uniqueItemCodes);
+    const beforeStockMap = new Map<string, number>();
+    for (const row of beforeRows || []) {
+      const code = String(row.item_code || '').trim().toUpperCase();
+      if (code) beforeStockMap.set(code, Number(row.current_stock ?? 0));
+    }
+
     const results: Array<{
       item_code: string;
       adjustment_type: 'add' | 'deduct' | 'redirect';
@@ -790,11 +804,46 @@ export async function POST(request: NextRequest) {
     }
 
     // Fetch updated stock balances for all affected items
-    const uniqueItemCodes = Array.from(new Set(validatedItems.map((i) => i.item_code)));
     const { data: updatedItems } = await supabaseAdmin
       .from('inventory_items')
       .select('item_code, item_name_ar, current_stock')
       .in('item_code', uniqueItemCodes);
+
+    const afterStockMap = new Map<string, number>();
+    for (const row of updatedItems || []) {
+      const code = String(row.item_code || '').trim().toUpperCase();
+      if (code) afterStockMap.set(code, Number(row.current_stock ?? 0));
+    }
+
+    for (const r of results) {
+      const beforeStock = beforeStockMap.get(r.item_code) ?? null;
+      const afterStock = afterStockMap.get(r.item_code) ?? beforeStock;
+      const typeLabel =
+        r.adjustment_type === 'add'
+          ? 'إضافة مخزون'
+          : r.adjustment_type === 'deduct'
+          ? 'خصم مخزون'
+          : 'توجيه وجبة (دون إرجاع)';
+      await logSessionAuditAction(activeSession, {
+        fallbackUsername: r.employee_name || effectiveEmployeeName,
+        fallbackEmployeeName: r.employee_name || effectiveEmployeeName,
+        module: 'inventory',
+        action_type: 'adjust',
+        entity_ref: r.item_code,
+        summary_ar: `${typeLabel}: ${r.item_code} (${r.quantity} وحدة)`,
+        details: {
+          item_code: r.item_code,
+          adjustment_type: r.adjustment_type,
+          requested_adjustment_type: r.requested_adjustment_type,
+          qty: r.quantity,
+          before_stock: beforeStock,
+          after_stock: afterStock,
+          reason: r.reason,
+          notes: r.notes || null,
+          reference_id: r.reference_id ?? null,
+        },
+      });
+    }
 
     const firstResult = results[0];
     const firstUpdatedItem =

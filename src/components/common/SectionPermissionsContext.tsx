@@ -6,6 +6,7 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from "react";
 import { usePathname, useRouter } from "next/navigation";
@@ -21,6 +22,8 @@ import {
   Users,
   Pencil,
   Send,
+  History,
+  Clock,
 } from "lucide-react";
 import {
   ALL_MODULE_PERMISSIONS,
@@ -34,6 +37,10 @@ import {
 } from "@/lib/permissions";
 import TelegramLinkSection, { TelegramStatusBadge } from "@/components/common/TelegramLinkSection";
 import { TelegramUserLinkFields, normalizeTelegramFields } from "@/lib/telegramLinking";
+import UserAuditLogModal, {
+  formatRiyadhDateTimeEn,
+  isUserCurrentlyOnline,
+} from "@/components/common/UserAuditLogModal";
 
 export type SectionKey = ModulePermissionKey;
 
@@ -73,6 +80,8 @@ interface StaffPermissionUser {
   telegram_username: string | null;
   telegram_link_code: string | null;
   telegram_link_expires_at: string | null;
+  last_login_at: string | null;
+  last_seen_at: string | null;
 }
 
 interface SectionPermissionsContextValue {
@@ -115,6 +124,8 @@ export function SectionPermissionsProvider({ children }: { children: React.React
   const [staffUsers, setStaffUsers] = useState<StaffPermissionUser[]>([]);
   const [draftPermissions, setDraftPermissions] = useState<Record<string, SectionKey[]>>({});
   const [editingRowId, setEditingRowId] = useState<string | null>(null);
+  const editingRowIdRef = useRef<string | null>(null);
+  const [auditModalUser, setAuditModalUser] = useState<StaffPermissionUser | null>(null);
   const [savingRowId, setSavingRowId] = useState<string | null>(null);
   const [isLoadingUsers, setIsLoadingUsers] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -122,6 +133,10 @@ export function SectionPermissionsProvider({ children }: { children: React.React
     type: "success" | "error";
     text: string;
   } | null>(null);
+
+  useEffect(() => {
+    editingRowIdRef.current = editingRowId;
+  }, [editingRowId]);
 
   // Global toast shown briefly after saving permissions
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -214,13 +229,11 @@ export function SectionPermissionsProvider({ children }: { children: React.React
 
   const canOpenAdminModal = isAdminOrSuperAdmin || allowedSections.includes("users");
 
-  // Open Admin Permissions Modal and fetch all staff users from Supabase
-  const openPermissionsModal = useCallback(async () => {
-    if (!canOpenAdminModal) return;
-    setIsModalOpen(true);
-    setModalFeedback(null);
-    setEditingRowId(null);
-    setIsLoadingUsers(true);
+  const fetchStaffUsersList = useCallback(async (opts?: { silent?: boolean }) => {
+    const silent = Boolean(opts?.silent);
+    if (!silent) {
+      setIsLoadingUsers(true);
+    }
     try {
       const res = await fetch("/api/users", { cache: "no-store" });
       const json = await res.json().catch(() => ({}));
@@ -242,6 +255,8 @@ export function SectionPermissionsProvider({ children }: { children: React.React
           telegram_username?: string | null;
           telegram_link_code?: string | null;
           telegram_link_expires_at?: string | null;
+          last_login_at?: string | null;
+          last_seen_at?: string | null;
         }) => {
           const isAdminUser = isAdminRole(u.role);
           const telegramFields = normalizeTelegramFields(u as Record<string, unknown>);
@@ -256,26 +271,61 @@ export function SectionPermissionsProvider({ children }: { children: React.React
               ? [...ALL_KEYS]
               : normalizePermissions(u.permissions, u.allowed_sections),
             ...telegramFields,
+            last_login_at: typeof u.last_login_at === "string" ? u.last_login_at : null,
+            last_seen_at: typeof u.last_seen_at === "string" ? u.last_seen_at : null,
           };
         }
       );
 
       setStaffUsers(parsedUsers);
-      const initialDraft: Record<string, SectionKey[]> = {};
-      for (const u of parsedUsers) {
-        initialDraft[u.id] = [...u.permissions];
+      if (!silent) {
+        const initialDraft: Record<string, SectionKey[]> = {};
+        for (const u of parsedUsers) {
+          initialDraft[u.id] = [...u.permissions];
+        }
+        setDraftPermissions(initialDraft);
+      } else {
+        setDraftPermissions((prev) => {
+          const next = { ...prev };
+          for (const u of parsedUsers) {
+            if (editingRowIdRef.current !== u.id && !(u.id in next)) {
+              next[u.id] = [...u.permissions];
+            }
+          }
+          return next;
+        });
       }
-      setDraftPermissions(initialDraft);
-      // Expand first non-admin user automatically if helpful, or keep collapsed until "تعديل الصلاحيات" is clicked
     } catch (err: unknown) {
-      setModalFeedback({
-        type: "error",
-        text: err instanceof Error ? err.message : "تعذر تحميل قائمة المستخدمين",
-      });
+      if (!silent) {
+        setModalFeedback({
+          type: "error",
+          text: err instanceof Error ? err.message : "تعذر تحميل قائمة المستخدمين",
+        });
+      }
     } finally {
-      setIsLoadingUsers(false);
+      if (!silent) {
+        setIsLoadingUsers(false);
+      }
     }
-  }, [canOpenAdminModal]);
+  }, []);
+
+  // Open Admin Permissions Modal and fetch all staff users from Supabase
+  const openPermissionsModal = useCallback(async () => {
+    if (!canOpenAdminModal) return;
+    setIsModalOpen(true);
+    setModalFeedback(null);
+    setEditingRowId(null);
+    await fetchStaffUsersList({ silent: false });
+  }, [canOpenAdminModal, fetchStaffUsersList]);
+
+  // Auto-refresh users list silently every 60 seconds while the Admin modal is open so online dots stay live
+  useEffect(() => {
+    if (!isModalOpen || !canOpenAdminModal) return;
+    const intervalId = setInterval(() => {
+      void fetchStaffUsersList({ silent: true });
+    }, 60_000);
+    return () => clearInterval(intervalId);
+  }, [isModalOpen, canOpenAdminModal, fetchStaffUsersList]);
 
   const toggleUserSection = (userId: string, key: SectionKey) => {
     setDraftPermissions((prev) => {
@@ -567,6 +617,8 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                     const selected = isUserAdmin ? ALL_KEYS : draftPermissions[user.id] || [];
                     const allSelected = selected.length === ALL_KEYS.length;
                     const isRowEditing = editingRowId === user.id;
+                    const isOnline = isUserCurrentlyOnline(user.last_seen_at);
+                    const lastLoginLabel = formatRiyadhDateTimeEn(user.last_login_at);
 
                     return (
                       <div
@@ -575,8 +627,16 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                       >
                         <div className="flex flex-wrap items-center justify-between gap-3">
                           <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 rounded-full bg-white/10 border border-white/20 flex items-center justify-center font-extrabold text-xs text-white shrink-0">
+                            <div className="relative w-10 h-10 rounded-full bg-white/10 border border-white/20 flex items-center justify-center font-extrabold text-xs text-white shrink-0">
                               {displayName.slice(0, 2).toUpperCase()}
+                              <span
+                                className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#0b111b] ${
+                                  isOnline
+                                    ? "bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.9)]"
+                                    : "bg-slate-500"
+                                }`}
+                                title={isOnline ? "متصل الآن" : "غير متصل"}
+                              />
                             </div>
                             <div>
                               <div className="text-sm font-extrabold text-white flex items-center gap-2 flex-wrap">
@@ -593,6 +653,17 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                     {user.role}
                                   </span>
                                 )}
+                                {isOnline ? (
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[10px] font-bold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                    متصل الآن
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/15 text-slate-400 text-[10px] font-bold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
+                                    غير متصل
+                                  </span>
+                                )}
                                 <TelegramStatusBadge
                                   chatId={user.telegram_chat_id}
                                   telegramUsername={user.telegram_username}
@@ -603,6 +674,21 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                 {user.job_title || user.role}
                                 {user.username ? ` • @${user.username}` : ""}
                               </div>
+                              <div className="flex items-center gap-1.5 text-[11px] text-white/55 font-medium mt-1">
+                                <Clock size={11} className="text-white/45 shrink-0" />
+                                <span>آخر دخول:</span>
+                                {lastLoginLabel ? (
+                                  <span
+                                    className="font-mono text-slate-200 font-semibold"
+                                    dir="ltr"
+                                    lang="en"
+                                  >
+                                    {lastLoginLabel}
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400">لم يسجل دخول بعد</span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -612,6 +698,16 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                 <span className="px-3 py-1.5 rounded-xl bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-xs font-bold">
                                   صلاحيات كاملة تلقائياً (Admin)
                                 </span>
+                                {isAdminOrSuperAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setAuditModalUser(user)}
+                                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-cyan-500/20 border border-white/15 hover:border-cyan-400/40 text-slate-100 hover:text-cyan-100 text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <History size={13} />
+                                    <span>سجل العمليات</span>
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>
@@ -630,7 +726,7 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                             ) : (
                               <>
                                 {!isRowEditing && (
-                                  <div className="hidden sm:flex items-center gap-1 flex-wrap max-w-[340px]">
+                                  <div className="hidden sm:flex items-center gap-1 flex-wrap max-w-[300px]">
                                     {ALL_MODULE_PERMISSIONS.filter((m) => selected.includes(m.key)).map(
                                       (m) => (
                                         <span
@@ -642,6 +738,16 @@ export function SectionPermissionsProvider({ children }: { children: React.React
                                       )
                                     )}
                                   </div>
+                                )}
+                                {isAdminOrSuperAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setAuditModalUser(user)}
+                                    className="px-3 py-1.5 rounded-xl bg-white/[0.06] hover:bg-cyan-500/20 border border-white/15 hover:border-cyan-400/40 text-slate-100 hover:text-cyan-100 text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer"
+                                  >
+                                    <History size={13} />
+                                    <span>سجل العمليات</span>
+                                  </button>
                                 )}
                                 {user.permissions.includes("telegram_bot") && (
                                   <button
@@ -813,6 +919,14 @@ export function SectionPermissionsProvider({ children }: { children: React.React
             </div>
           </div>
         </div>
+      )}
+
+      {/* Admin Per-User Audit Log Modal */}
+      {auditModalUser && isAdminOrSuperAdmin && (
+        <UserAuditLogModal
+          user={auditModalUser}
+          onClose={() => setAuditModalUser(null)}
+        />
       )}
     </SectionPermissionsContext.Provider>
   );

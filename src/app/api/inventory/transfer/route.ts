@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 const ALLOWED_DESTINATIONS = new Set(['production_stock']);
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
@@ -150,6 +151,26 @@ export async function POST(req: NextRequest) {
         .eq('item_code', itemCode)
         .maybeSingle();
 
+      await logSessionAuditAction(session, {
+        fallbackUsername: actor.actorName,
+        fallbackEmployeeName: actor.actorName,
+        module: 'transfers',
+        action_type: 'transfer',
+        entity_ref: itemCode,
+        summary_ar: `تحويل داخلي للصنف ${itemCode}: ${rawCartons} كرتون (${quantityUnits} وحدة)`,
+        details: {
+          item_code: itemCode,
+          cartons: rawCartons,
+          pieces: quantityUnits,
+          units_per_carton: unitsPerCarton,
+          main_stock_before: rpcData?.main_stock_before ?? null,
+          main_stock_after: refreshedItem?.main_stock ?? rpcData?.main_stock_after ?? null,
+          production_stock_before: rpcData?.production_stock_before ?? null,
+          production_stock_after: refreshedItem?.production_stock ?? rpcData?.production_stock_after ?? null,
+          notes: notes || null,
+        },
+      });
+
       return NextResponse.json(
         {
           success: true,
@@ -270,6 +291,26 @@ export async function POST(req: NextRequest) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      fallbackUsername: actor.actorName,
+      fallbackEmployeeName: actor.actorName,
+      module: 'transfers',
+      action_type: 'transfer',
+      entity_ref: itemCode,
+      summary_ar: `تحويل داخلي للصنف ${itemCode}: ${rawCartons} كرتون (${quantityUnits} وحدة)`,
+      details: {
+        item_code: itemCode,
+        cartons: rawCartons,
+        pieces: quantityUnits,
+        units_per_carton: unitsPerCarton,
+        main_stock_before: mainBefore,
+        main_stock_after: mainAfter,
+        production_stock_before: prodBefore,
+        production_stock_after: prodAfter,
+        notes: notes || null,
+      },
+    });
 
     return NextResponse.json(
       {

@@ -15,6 +15,7 @@ import {
   isMissingColumnSupabaseError,
   normalizeTelegramFields,
 } from '@/lib/telegramLinking';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
   return isMissingColumnSupabaseError(err);
@@ -156,6 +157,8 @@ export async function GET() {
       'telegram_username',
       'telegram_link_code',
       'telegram_link_expires_at',
+      'last_login_at',
+      'last_seen_at',
     ];
 
     let data: any[] | null = null;
@@ -220,6 +223,8 @@ export async function GET() {
         can_use_ai_minutes: Boolean(u.can_use_ai_minutes),
         permissions: effectivePerms,
         allowed_sections: effectivePerms,
+        last_login_at: u.last_login_at ?? null,
+        last_seen_at: u.last_seen_at ?? null,
         ...telegramFields,
       };
     });
@@ -319,6 +324,21 @@ export async function PATCH(req: Request) {
           telegram_revoked: telegramRevoked,
         });
       }
+
+      await logSessionAuditAction(session, {
+        module: 'users',
+        action_type: 'update',
+        entity_ref: results.map((r) => r.id).slice(0, 3).join(', ') || 'permissions_batch',
+        summary_ar: `تحديث صلاحيات الأقسام لعدد (${results.length}) مستخدم`,
+        details: {
+          updated_count: results.length,
+          updates: results.map((r) => ({
+            user_id: r.id,
+            permissions: r.permissions,
+            telegram_revoked: r.telegram_revoked,
+          })),
+        },
+      });
 
       revalidatePath('/');
       revalidatePath('/inventory');
@@ -460,9 +480,22 @@ export async function PATCH(req: Request) {
         .select('id, username, role, name_ar, name_en, job_title, email, personal_meet_url, can_use_ai_minutes')
         .maybeSingle();
       if (!retryRes.error) {
+        const retriedUser =
+          retryRes.data || { id: targetUserId || targetUsername, username: targetUsername, ...cleanPayload };
+        await logSessionAuditAction(session, {
+          module: 'users',
+          action_type: 'update',
+          entity_ref: String((retriedUser as { username?: string })?.username || targetUsername || targetUserId),
+          summary_ar: `تحديث بيانات المستخدم (${String((retriedUser as { username?: string })?.username || targetUsername || targetUserId)})`,
+          details: {
+            target_user_id: targetUserId || null,
+            target_username: targetUsername || null,
+            updated_fields: Object.keys(cleanPayload),
+          },
+        });
         return NextResponse.json({
           success: true,
-          user: retryRes.data || { id: targetUserId || targetUsername, username: targetUsername, ...cleanPayload },
+          user: retriedUser,
         });
       }
     }
@@ -499,6 +532,22 @@ export async function PATCH(req: Request) {
         }
       }
     }
+
+    await logSessionAuditAction(session, {
+      module: 'users',
+      action_type: 'update',
+      entity_ref: String((data as { username?: string } | null)?.username || targetUsername || targetUserId),
+      summary_ar:
+        body.permissions !== undefined || body.allowed_sections !== undefined
+          ? `تحديث صلاحيات وبيانات المستخدم (${String((data as { username?: string } | null)?.username || targetUsername || targetUserId)})`
+          : `تحديث بيانات المستخدم (${String((data as { username?: string } | null)?.username || targetUsername || targetUserId)})`,
+      details: {
+        target_user_id: (data as { id?: string } | null)?.id || targetUserId || null,
+        target_username: (data as { username?: string } | null)?.username || targetUsername || null,
+        updated_fields: Object.keys(updatePayload),
+        telegram_revoked: telegramRevokedInPatch,
+      },
+    });
 
     return NextResponse.json({
       success: true,

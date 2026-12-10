@@ -5,6 +5,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { createPurchaseOrderServer, fetchPurchaseOrdersServer } from '@/lib/purchaseOrdersServer';
 import { sanitizeCreatorName } from '@/lib/poAuth';
+import { logSessionAuditAction } from '@/lib/auditLog';
 
 export async function GET() {
   try {
@@ -294,6 +295,24 @@ export async function POST(req: Request) {
         deliveryToken: sharedToken,
       };
 
+      await logSessionAuditAction(session, {
+        fallbackUsername: fallbackName,
+        fallbackEmployeeName: fallbackName,
+        module: 'suppliers',
+        action_type: 'create',
+        entity_ref: unifiedPoNumber,
+        summary_ar: `إنشاء أمر شراء ${unifiedPoNumber} (${normalizedItems.length} أصناف) بقيمة ${grandTotalCost} ر.س`,
+        details: {
+          po_number: unifiedPoNumber,
+          supplier_id: supplier_id || null,
+          supplier_name: resolvedSupplierName,
+          amount: grandTotalCost,
+          quantity: grandTotalUnits,
+          items_count: normalizedItems.length,
+          status: poStatus,
+        },
+      });
+
       revalidateTag('purchase-orders', 'max');
       revalidatePath('/suppliers');
       return NextResponse.json({ purchaseOrder: consolidatedPO });
@@ -321,6 +340,23 @@ export async function POST(req: Request) {
       userId,
       fallbackName
     );
+
+    await logSessionAuditAction(session, {
+      fallbackUsername: fallbackName,
+      fallbackEmployeeName: fallbackName,
+      module: 'suppliers',
+      action_type: 'create',
+      entity_ref: String(purchaseOrder?.po_number || po_number || ''),
+      summary_ar: `إنشاء أمر شراء ${purchaseOrder?.po_number || po_number || ''} (${inventory_item_code})`,
+      details: {
+        po_number: purchaseOrder?.po_number || po_number || null,
+        supplier_id: supplier_id || null,
+        item_code: String(inventory_item_code),
+        quantity: Number(quantity),
+        amount: Number(total_cost) || 0,
+        status: status || null,
+      },
+    });
 
     revalidateTag('purchase-orders', 'max');
     return NextResponse.json({ purchaseOrder });
@@ -476,6 +512,24 @@ export async function PATCH(req: Request) {
       }
     }
 
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'update',
+      entity_ref: poNumber,
+      summary_ar: isReceiptConfirm
+        ? `تأكيد استلام أمر الشراء ${poNumber}`
+        : `تحديث أمر الشراء ${poNumber}${body.status ? ` (${String(body.status).trim()})` : ''}`,
+      details: {
+        po_number: poNumber,
+        supplier_id: body.supplier_id ?? null,
+        status: body.status ?? null,
+        quantity: body.quantity ?? null,
+        amount: body.total_cost ?? null,
+        received_quantity: body.received_quantity ?? null,
+        damaged_quantity: body.damaged_quantity ?? null,
+      },
+    });
+
     revalidateTag('purchase-orders', 'max');
     revalidatePath('/');
     revalidatePath('/suppliers');
@@ -528,6 +582,16 @@ export async function DELETE(req: Request) {
         { status: 500 }
       );
     }
+
+    await logSessionAuditAction(session, {
+      module: 'suppliers',
+      action_type: 'delete',
+      entity_ref: poNumber,
+      summary_ar: `حذف أمر الشراء ${poNumber}`,
+      details: {
+        po_number: poNumber,
+      },
+    });
 
     revalidateTag('purchase-orders', 'max');
     revalidatePath('/suppliers');
