@@ -657,9 +657,8 @@ export async function GET() {
 }
 
 const PRIORITY_LABELS_AR: Record<Office360TaskPriority, string> = {
-  urgent: 'عاجل',
   high: 'عالي',
-  medium: 'متوسط',
+  medium: 'عادي',
   low: 'منخفض',
 };
 

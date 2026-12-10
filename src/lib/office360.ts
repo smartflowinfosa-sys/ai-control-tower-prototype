@@ -13,7 +13,7 @@ export type Office360PrimaryDepartmentKey =
   | 'warehouse'
   | 'kitchen';
 
-export type Office360TaskPriority = 'urgent' | 'high' | 'medium' | 'low';
+export type Office360TaskPriority = 'high' | 'medium' | 'low';
 export type Office360TaskStatus = 'pending' | 'in_progress' | 'completed';
 
 export interface Office360User {
@@ -335,26 +335,21 @@ export function getDepartmentLabelAr(dept: string | null | undefined): string {
 }
 
 export const PRIORITY_ORDER: Record<Office360TaskPriority, number> = {
-  urgent: 0,
-  high: 1,
-  medium: 2,
-  low: 3,
+  high: 0,
+  medium: 1,
+  low: 2,
 };
 
 export const OFFICE_360_TASK_PRIORITY_META: Record<
   Office360TaskPriority,
   { label: string; classes: string }
 > = {
-  urgent: {
-    label: 'عاجل',
-    classes: 'bg-rose-500/20 border-rose-400/45 text-rose-200',
-  },
   high: {
     label: 'عالي',
-    classes: 'bg-amber-500/20 border-amber-400/45 text-amber-200',
+    classes: 'bg-rose-500/20 border-rose-400/45 text-rose-200',
   },
   medium: {
-    label: 'متوسط',
+    label: 'عادي',
     classes: 'bg-sky-500/15 border-sky-400/35 text-sky-200',
   },
   low: {
@@ -382,9 +377,15 @@ export const OFFICE_360_TASK_STATUS_META: Record<
 };
 
 export function normalizeTaskPriority(raw: unknown): Office360TaskPriority {
-  const val = String(raw || '').trim().toLowerCase();
-  if (val === 'urgent' || val === 'high' || val === 'medium' || val === 'low') {
-    return val;
+  const val = normalizeText(raw);
+  if (val === 'low' || val === 'منخفض') {
+    return 'low';
+  }
+  if (val === 'high' || val === 'urgent' || val === 'عالي' || val === 'عاجل') {
+    return 'high';
+  }
+  if (val === 'medium' || val === 'normal' || val === 'عادي' || val === 'متوسط') {
+    return 'medium';
   }
   return 'medium';
 }

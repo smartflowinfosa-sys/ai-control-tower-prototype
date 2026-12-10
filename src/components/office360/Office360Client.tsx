@@ -21,13 +21,11 @@ import {
   Loader2,
   Lock,
   Sparkles,
-  ChevronLeft,
   Compass,
   LayoutGrid,
   UsersRound,
   Bot,
 } from "lucide-react";
-import { ALL_MODULE_PERMISSIONS, isAdminRole } from "@/lib/permissions";
 import { toEnglishDigits } from "@/lib/telegramLinking";
 import {
   formatRiyadhDateTimeEn,
@@ -42,6 +40,7 @@ import {
   getDepartmentLabelAr,
   getEmployeeAvatarSrc,
   isDepartmentTargetUsername,
+  normalizeTaskPriority,
   type Office360ActiveMeeting,
   type Office360DepartmentKey,
   type Office360DepartmentMeta,
@@ -59,6 +58,7 @@ import SpatialFloorplan360, {
 import { ZahiAgentOfficeDrawer } from "@/components/office360/MeetingAndAgentDrawers";
 import CleanDeadlineInput from "@/components/office360/CleanDeadlineInput";
 import DepartmentTasksBanner from "@/components/office360/DepartmentTasksBanner";
+import EmployeeIdentityCard from "@/components/office360/EmployeeIdentityCard";
 
 const englishNumericStyle: CSSProperties = {
   fontFamily:
@@ -315,18 +315,6 @@ export default function Office360Client() {
     }
     return map;
   }, [users]);
-
-  const tasksByUsername = useMemo(() => {
-    const map = new Map<string, Office360Task[]>();
-    for (const t of tasks) {
-      if (isDepartmentTargetUsername(t.assigned_to_username)) continue;
-      const key = t.assigned_to_username.trim().toLowerCase();
-      const list = map.get(key) || [];
-      list.push(t);
-      map.set(key, list);
-    }
-    return map;
-  }, [tasks]);
 
   const departmentTasks = useMemo(() => {
     const map: Record<Office360PrimaryDepartmentKey, Office360Task[]> = {
@@ -586,229 +574,6 @@ export default function Office360Client() {
 
   const fallbackUsers = usersByDepartment.operations;
 
-  const renderDeskCard = (user: Office360User, deptAccentClasses: string) => {
-    const online = isUserCurrentlyOnline(user.last_seen_at);
-    const lastLoginLabel = formatRiyadhDateTimeEn(user.last_login_at);
-    const displayName = user.name_ar || user.name_en || user.username;
-    const isTargetAdmin = isAdminRole(user.role);
-    const userTasks = tasksByUsername.get(user.username.trim().toLowerCase()) || [];
-    const activeTasks = userTasks.filter((t) => t.status !== "completed");
-    const spotlightTask =
-      activeTasks.find((t) => t.status === "in_progress") || activeTasks[0] || null;
-    const deskKpis = getDeptKpiSnippets(user.department, kpis);
-    const allowedAssign = canAssignToUser(user);
-
-    return (
-      <div
-        key={user.id}
-        role="button"
-        tabIndex={0}
-        onClick={() => openDeskDrawer(user, false)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            openDeskDrawer(user, false);
-          }
-        }}
-        className="group text-right rounded-2xl bg-[#0b131d]/75 hover:bg-[#0e1a28]/90 border border-white/15 hover:border-white/30 p-4 space-y-3.5 transition-all cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.32)] hover:shadow-[0_12px_32px_rgba(0,0,0,0.48)]"
-      >
-        {/* Top Employee Header */}
-        <div className="flex items-start justify-between gap-3">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="relative w-[52px] h-[52px] rounded-full bg-slate-900/90 ring-2 ring-white/20 flex items-center justify-center font-extrabold text-sm text-white shrink-0">
-              <img
-                src={getEmployeeAvatarSrc(user)}
-                alt={displayName}
-                className="w-full h-full rounded-full object-cover object-top brightness-95 contrast-105"
-              />
-              <span className="pointer-events-none absolute inset-0 rounded-full shadow-[inset_0_0_14px_rgba(5,14,20,0.72)] ring-1 ring-inset ring-white/15" />
-              <span
-                className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#0b131d] ${
-                  online
-                    ? "bg-emerald-400 animate-pulse shadow-[0_0_10px_rgba(52,211,153,0.95)]"
-                    : "bg-slate-500"
-                }`}
-              />
-            </div>
-
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h4 className="text-sm sm:text-base font-extrabold text-white truncate">
-                  {displayName}
-                </h4>
-                {online ? (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[10px] font-bold">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    متصل الآن
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/15 text-slate-400 text-[10px] font-bold">
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
-                    غير متصل
-                  </span>
-                )}
-              </div>
-
-              <div className="text-[11px] text-slate-400 font-medium mt-0.5 flex items-center gap-1.5 flex-wrap">
-                <span>{user.job_title || user.role}</span>
-                <span>•</span>
-                <span className="font-mono text-slate-300" dir="ltr" style={englishNumericStyle}>
-                  @{user.username}
-                </span>
-              </div>
-
-              <div className="text-[11px] text-white/55 mt-1 flex items-center gap-1.5">
-                <Clock size={11} className="text-white/45 shrink-0" />
-                <span>آخر دخول:</span>
-                {lastLoginLabel ? (
-                  <span className="font-mono text-slate-200 font-semibold" dir="ltr" style={englishNumericStyle}>
-                    {lastLoginLabel}
-                  </span>
-                ) : (
-                  <span className="text-slate-500">لم يسجل دخول بعد</span>
-                )}
-              </div>
-            </div>
-          </div>
-
-          <ChevronLeft
-            size={16}
-            className="text-white/40 group-hover:text-white group-hover:-translate-x-0.5 transition-all shrink-0 mt-1"
-          />
-        </div>
-
-        {/* Role & Permission Pills */}
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span
-            className={`px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold ${deptAccentClasses}`}
-          >
-            {user.role}
-          </span>
-          {isTargetAdmin ? (
-            <span className="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-400/25 text-emerald-200 text-[10px] font-bold">
-              صلاحية كاملة
-            </span>
-          ) : (
-            ALL_MODULE_PERMISSIONS.filter((m) => user.permissions.includes(m.key))
-              .slice(0, 4)
-              .map((m) => (
-                <span
-                  key={`${user.id}-${m.key}`}
-                  className="px-2 py-0.5 rounded-md bg-white/[0.05] border border-white/10 text-[10px] font-semibold text-slate-300"
-                >
-                  {m.labelAr}
-                </span>
-              ))
-          )}
-        </div>
-
-        {/* Permission-Aware Live Department KPI Snippet */}
-        {deskKpis.length > 0 && (
-          <div className="grid grid-cols-2 gap-2">
-            {deskKpis.map((item, idx) => (
-              <div
-                key={`${user.id}-kpi-${idx}`}
-                className="rounded-xl bg-white/[0.03] border border-white/10 px-3 py-2"
-              >
-                <div className="text-[10px] text-slate-400 font-semibold truncate">
-                  {item.label}
-                </div>
-                {item.value !== null ? (
-                  <div
-                    className={`text-xs sm:text-sm font-mono font-extrabold mt-0.5 ${
-                      item.accent || "text-white"
-                    }`}
-                    dir="ltr"
-                    style={englishNumericStyle}
-                  >
-                    {item.value}
-                  </div>
-                ) : (
-                  <div className="text-[10px] text-slate-500 font-semibold mt-0.5 flex items-center gap-1">
-                    <Lock size={10} />
-                    <span>محدود الصلاحية</span>
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Active Task on Desk */}
-        <div className="rounded-xl bg-black/30 border border-white/10 p-3 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-bold text-slate-300">المهمة النشطة على المكتب</span>
-            <span
-              className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/10 text-slate-200"
-              dir="ltr"
-              style={englishNumericStyle}
-            >
-              {fmtNum(activeTasks.length)} نشطة
-            </span>
-          </div>
-
-          {spotlightTask ? (
-            <div className="space-y-1.5">
-              <div className="text-xs font-extrabold text-white line-clamp-1">
-                {toEnglishDigits(spotlightTask.title)}
-              </div>
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span
-                  className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
-                    OFFICE_360_TASK_STATUS_META[spotlightTask.status].classes
-                  }`}
-                >
-                  {OFFICE_360_TASK_STATUS_META[spotlightTask.status].label}
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${
-                    OFFICE_360_TASK_PRIORITY_META[spotlightTask.priority].classes
-                  }`}
-                >
-                  {OFFICE_360_TASK_PRIORITY_META[spotlightTask.priority].label}
-                </span>
-                {spotlightTask.due_date && (
-                  <span
-                    className="text-[10px] font-mono text-slate-300 flex items-center gap-1"
-                    dir="ltr"
-                    style={englishNumericStyle}
-                  >
-                    <Calendar size={10} />
-                    Deadline: {toEnglishDigits(spotlightTask.due_date)}
-                  </span>
-                )}
-              </div>
-            </div>
-          ) : (
-            <div className="text-[11px] text-slate-500 font-medium">
-              لا توجد مهام نشطة حالياً — المكتب جاهز لاستلام مهام جديدة.
-            </div>
-          )}
-        </div>
-
-        {/* Desk Footer Quick Action */}
-        <div className="flex items-center justify-between gap-2 pt-1">
-          <span className="text-[11px] text-white/50 group-hover:text-white/80 font-semibold transition-colors">
-            اضغط لعرض مهام المكتب
-          </span>
-          {allowedAssign && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                openDeskDrawer(user, true);
-              }}
-              className="px-3 py-1.5 rounded-xl bg-white/[0.07] hover:bg-cyan-500/20 border border-white/15 hover:border-cyan-400/40 text-white hover:text-cyan-100 text-[11px] font-extrabold flex items-center gap-1 transition-all cursor-pointer"
-            >
-              <Plus size={12} />
-              <span>إسناد مهمة</span>
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  };
-
   return (
     <div dir="rtl" className="min-h-screen p-4 sm:p-6 lg:p-8 space-y-6 text-white">
       {/* Top Floating HUD Bar */}
@@ -1001,7 +766,6 @@ export default function Office360Client() {
         <SpatialFloorplan360
           users={users}
           usersByDepartment={usersByDepartment}
-          tasksByUsername={tasksByUsername}
           departmentTasks={departmentTasks}
           kpis={kpis}
           zahiAgent={zahiAgent}
@@ -1115,13 +879,20 @@ export default function Office360Client() {
                     </div>
                   ) : (
                     <div
-                      className={`grid gap-4 ${
+                      className={`grid auto-rows-fr gap-4 ${
                         deptUsers.length > 1
                           ? "grid-cols-1 md:grid-cols-2"
                           : "grid-cols-1"
                       }`}
                     >
-                      {deptUsers.map((u) => renderDeskCard(u, dept.badgeClasses))}
+                      {deptUsers.map((u) => (
+                        <EmployeeIdentityCard
+                          key={u.id}
+                          user={u}
+                          roleBadgeClasses={dept.badgeClasses}
+                          onSelect={(selected) => openDeskDrawer(selected, false)}
+                        />
+                      ))}
                     </div>
                   )}
                 </section>
@@ -1144,10 +915,15 @@ export default function Office360Client() {
                   <p className="text-xs text-slate-400">أعضاء الفريق الإضافيون في النظام</p>
                 </div>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {fallbackUsers.map((u) =>
-                  renderDeskCard(u, "bg-white/10 border-white/20 text-slate-200")
-                )}
+              <div className="grid auto-rows-fr grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+                {fallbackUsers.map((u) => (
+                  <EmployeeIdentityCard
+                    key={u.id}
+                    user={u}
+                    roleBadgeClasses="bg-white/10 border-white/20 text-slate-200"
+                    onSelect={(selected) => openDeskDrawer(selected, false)}
+                  />
+                ))}
               </div>
             </section>
           )}
@@ -1177,7 +953,7 @@ export default function Office360Client() {
                   />
                   <span className="pointer-events-none absolute inset-0 rounded-full shadow-[inset_0_0_14px_rgba(5,14,20,0.72)] ring-1 ring-inset ring-white/15" />
                   <span
-                    className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#0a121c] ${
+                    className={`absolute -bottom-0.5 -left-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#0a121c] ${
                       isUserCurrentlyOnline(selectedUser.last_seen_at)
                         ? "bg-emerald-400 animate-pulse"
                         : "bg-slate-500"
@@ -1196,6 +972,8 @@ export default function Office360Client() {
                   </div>
 
                   <div className="flex items-center gap-2 flex-wrap mt-1 text-xs text-slate-300">
+                    <span>{selectedUser.job_title || selectedUser.role}</span>
+                    <span>•</span>
                     <span>{getDepartmentLabelAr(selectedUser.department)}</span>
                     <span>•</span>
                     {isUserCurrentlyOnline(selectedUser.last_seen_at) ? (
@@ -1363,10 +1141,14 @@ export default function Office360Client() {
                               </span>
                               <span
                                 className={`px-2 py-0.5 rounded-md border font-bold ${
-                                  OFFICE_360_TASK_PRIORITY_META[task.priority].classes
+                                  OFFICE_360_TASK_PRIORITY_META[normalizeTaskPriority(task.priority)]
+                                    .classes
                                 }`}
                               >
-                                {OFFICE_360_TASK_PRIORITY_META[task.priority].label}
+                                {
+                                  OFFICE_360_TASK_PRIORITY_META[normalizeTaskPriority(task.priority)]
+                                    .label
+                                }
                               </span>
                               {task.due_date && (
                                 <span
@@ -1501,9 +1283,8 @@ export default function Office360Client() {
                         }
                         className="w-full px-3 py-2 rounded-xl bg-[#0d1722] border border-white/15 text-xs text-white outline-none"
                       >
-                        <option value="urgent">عاجل</option>
                         <option value="high">عالي</option>
-                        <option value="medium">متوسط</option>
+                        <option value="medium">عادي</option>
                         <option value="low">منخفض</option>
                       </select>
                     </div>
@@ -1537,7 +1318,7 @@ export default function Office360Client() {
                     ) : (
                       <>
                         <Plus size={14} />
-                        <span>إسناد المهمة للمكتب</span>
+                        <span>+ إسناد مهمة</span>
                       </>
                     )}
                   </button>
@@ -1718,9 +1499,8 @@ export default function Office360Client() {
                     }
                     className="w-full px-3 py-2.5 rounded-xl bg-[#0d1722] border border-white/15 text-xs sm:text-sm text-white outline-none"
                   >
-                    <option value="urgent">عاجل</option>
                     <option value="high">عالي</option>
-                    <option value="medium">متوسط</option>
+                    <option value="medium">عادي</option>
                     <option value="low">منخفض</option>
                   </select>
                 </div>

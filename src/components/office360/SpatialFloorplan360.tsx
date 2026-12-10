@@ -8,21 +8,14 @@ import {
   ChefHat,
   Users,
   Bot,
-  Clock,
   Sparkles,
-  CheckCircle2,
   Lock,
-  Monitor,
   ChevronLeft,
   Plus,
 } from "lucide-react";
 import { toEnglishDigits } from "@/lib/telegramLinking";
+import { isUserCurrentlyOnline } from "@/components/common/UserAuditLogModal";
 import {
-  formatRiyadhDateTimeEn,
-  isUserCurrentlyOnline,
-} from "@/components/common/UserAuditLogModal";
-import {
-  getEmployeeAvatarSrc,
   type Office360ActiveMeeting,
   type Office360DepartmentKey,
   type Office360Kpis,
@@ -33,6 +26,7 @@ import {
   type Office360ZahiAgentSummary,
 } from "@/lib/office360";
 import DepartmentTasksBanner from "@/components/office360/DepartmentTasksBanner";
+import EmployeeIdentityCard from "@/components/office360/EmployeeIdentityCard";
 
 export type FloorplanSpotlightKey =
   | "all"
@@ -103,8 +97,6 @@ interface WingTheme {
   headerBgClass: string;
   badgeClass: string;
   iconBoxClass: string;
-  monitorGlowClass: string;
-  monitorIdleClass: string;
   dotColor: string;
   icon: React.ReactNode;
 }
@@ -120,8 +112,6 @@ const WING_THEMES: Record<Office360PrimaryDepartmentKey, WingTheme> = {
     headerBgClass: "from-emerald-500/[0.11] via-teal-500/[0.04] to-transparent",
     badgeClass: "bg-emerald-500/15 border-emerald-400/35 text-emerald-200",
     iconBoxClass: "bg-emerald-500/15 border-emerald-400/35 text-emerald-300",
-    monitorGlowClass: "from-emerald-400/80 via-teal-300/70 to-emerald-400/80 shadow-[0_0_12px_rgba(52,211,153,0.65)]",
-    monitorIdleClass: "from-slate-600/40 via-slate-500/30 to-slate-600/40",
     dotColor: "#34d399",
     icon: <Briefcase size={18} />,
   },
@@ -135,8 +125,6 @@ const WING_THEMES: Record<Office360PrimaryDepartmentKey, WingTheme> = {
     headerBgClass: "from-amber-500/[0.11] via-yellow-500/[0.03] to-transparent",
     badgeClass: "bg-amber-500/15 border-amber-400/35 text-amber-200",
     iconBoxClass: "bg-amber-500/15 border-amber-400/35 text-amber-300",
-    monitorGlowClass: "from-amber-400/80 via-yellow-300/70 to-amber-400/80 shadow-[0_0_12px_rgba(251,191,36,0.6)]",
-    monitorIdleClass: "from-slate-600/40 via-slate-500/30 to-slate-600/40",
     dotColor: "#fbbf24",
     icon: <Wallet size={18} />,
   },
@@ -150,8 +138,6 @@ const WING_THEMES: Record<Office360PrimaryDepartmentKey, WingTheme> = {
     headerBgClass: "from-cyan-500/[0.11] via-blue-500/[0.04] to-transparent",
     badgeClass: "bg-cyan-500/15 border-blue-400/35 text-cyan-200",
     iconBoxClass: "bg-cyan-500/15 border-blue-400/35 text-cyan-300",
-    monitorGlowClass: "from-cyan-400/80 via-blue-300/70 to-cyan-400/80 shadow-[0_0_12px_rgba(34,211,238,0.6)]",
-    monitorIdleClass: "from-slate-600/40 via-slate-500/30 to-slate-600/40",
     dotColor: "#22d3ee",
     icon: <Package size={18} />,
   },
@@ -165,8 +151,6 @@ const WING_THEMES: Record<Office360PrimaryDepartmentKey, WingTheme> = {
     headerBgClass: "from-rose-500/[0.11] via-orange-500/[0.04] to-transparent",
     badgeClass: "bg-rose-500/15 border-orange-400/35 text-rose-200",
     iconBoxClass: "bg-rose-500/15 border-orange-400/35 text-rose-300",
-    monitorGlowClass: "from-rose-400/80 via-orange-300/70 to-rose-400/80 shadow-[0_0_12px_rgba(251,113,133,0.6)]",
-    monitorIdleClass: "from-slate-600/40 via-slate-500/30 to-slate-600/40",
     dotColor: "#fb7185",
     icon: <ChefHat size={18} />,
   },
@@ -251,7 +235,6 @@ function getWingKpiBadges(
 interface SpatialFloorplan360Props {
   users: Office360User[];
   usersByDepartment: Record<Office360DepartmentKey, Office360User[]>;
-  tasksByUsername: Map<string, Office360Task[]>;
   departmentTasks: Record<Office360PrimaryDepartmentKey, Office360Task[]>;
   kpis: Office360Kpis | null;
   zahiAgent: Office360ZahiAgentSummary;
@@ -270,7 +253,6 @@ interface SpatialFloorplan360Props {
 export default function SpatialFloorplan360({
   users,
   usersByDepartment,
-  tasksByUsername,
   departmentTasks,
   kpis,
   zahiAgent,
@@ -306,170 +288,6 @@ export default function SpatialFloorplan360({
   };
 
   const fallbackUsers = usersByDepartment.operations;
-
-  const renderWorkstationDesk = (user: Office360User, theme: WingTheme | null) => {
-    const online = isUserCurrentlyOnline(user.last_seen_at);
-    const displayName = user.name_ar || user.name_en || user.username;
-    const avatarSrc = getEmployeeAvatarSrc(user);
-    const avatarFailed = Boolean(failedAvatars[user.id]);
-    const lastLoginStr = formatRiyadhDateTimeEn(user.last_login_at);
-    const userTasks = tasksByUsername.get(user.username.trim().toLowerCase()) || [];
-    const activeTasks = userTasks.filter((t) => t.status !== "completed");
-    const topTask =
-      activeTasks.find((t) => t.status === "in_progress") || activeTasks[0] || null;
-
-    return (
-      <button
-        key={user.id}
-        type="button"
-        onClick={() => onSelectUser(user)}
-        className="group relative w-full text-right rounded-2xl bg-[#071119]/85 hover:bg-[#0b1924]/95 border border-white/12 hover:border-white/30 p-3.5 transition-all duration-200 cursor-pointer shadow-[0_8px_24px_rgba(0,0,0,0.35)] hover:shadow-[0_12px_32px_rgba(0,0,0,0.55)] flex flex-col justify-between gap-3"
-      >
-        {/* Architectural Mini-Desk Edge & Monitor Glow Bar */}
-        <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.07]">
-          <div className="flex items-center gap-2 flex-1 min-w-0">
-            <Monitor
-              size={12}
-              className={online ? "text-emerald-300 shrink-0" : "text-slate-500 shrink-0"}
-            />
-            <div
-              className={`h-1.5 flex-1 max-w-[92px] rounded-full bg-gradient-to-l ${
-                online
-                  ? theme?.monitorGlowClass ||
-                    "from-emerald-400/80 via-cyan-300/70 to-emerald-400/80"
-                  : theme?.monitorIdleClass || "from-slate-600/40 to-slate-700/40"
-              }`}
-            />
-          </div>
-
-          <div className="flex items-center gap-1.5 shrink-0">
-            {online ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[10px] font-extrabold">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.95)]" />
-                متصل الآن
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/12 text-slate-400 text-[10px] font-bold">
-                <span className="w-1.5 h-1.5 rounded-full bg-slate-500" />
-                غير متصل
-              </span>
-            )}
-          </div>
-        </div>
-
-        {/* Clean 52px Character Portrait + Identity */}
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="relative shrink-0">
-            <div
-              className={`relative w-[52px] h-[52px] rounded-full overflow-hidden bg-slate-900/90 flex items-center justify-center ${
-                online
-                  ? "ring-2 ring-emerald-400 shadow-[0_0_16px_rgba(52,211,153,0.45)]"
-                  : "ring-2 ring-white/20"
-              }`}
-            >
-              {!avatarFailed ? (
-                <>
-                  <img
-                    src={avatarSrc}
-                    alt={displayName}
-                    onError={() =>
-                      setFailedAvatars((prev) => ({ ...prev, [user.id]: true }))
-                    }
-                    className="w-full h-full object-cover object-top brightness-95 contrast-105"
-                  />
-                  {/* Subtle Dark-Glass Inner Vignette so white portrait backdrops blend cleanly */}
-                  <span className="pointer-events-none absolute inset-0 rounded-full shadow-[inset_0_0_14px_rgba(5,14,20,0.72)] ring-1 ring-inset ring-white/15" />
-                </>
-              ) : (
-                <span className="text-xs font-extrabold text-white">
-                  {displayName.slice(0, 2).toUpperCase()}
-                </span>
-              )}
-            </div>
-            <span
-              className={`absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 rounded-full border-2 border-[#071119] ${
-                online
-                  ? "bg-emerald-400 animate-pulse shadow-[0_0_8px_rgba(52,211,153,0.95)]"
-                  : "bg-slate-500"
-              }`}
-            />
-          </div>
-
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <h4 className="text-sm font-extrabold text-white truncate">{displayName}</h4>
-              <ChevronLeft
-                size={14}
-                className="text-white/35 group-hover:text-white group-hover:-translate-x-0.5 transition-all shrink-0"
-              />
-            </div>
-
-            <div className="flex items-center gap-1.5 flex-wrap mt-0.5">
-              <span
-                className={`px-1.5 py-0.5 rounded border text-[10px] font-bold truncate max-w-[140px] ${
-                  theme?.badgeClass || "bg-white/10 border-white/20 text-slate-200"
-                }`}
-              >
-                {user.job_title || user.role}
-              </span>
-              <span
-                className="text-[10px] font-mono text-slate-400 truncate"
-                dir="ltr"
-                style={englishNumericStyle}
-              >
-                @{user.username}
-              </span>
-            </div>
-
-            <div className="text-[10px] text-white/50 mt-1 flex items-center gap-1 truncate">
-              <Clock size={10} className="shrink-0" />
-              <span>آخر دخول:</span>
-              <span
-                className="font-mono text-slate-300 font-semibold truncate"
-                dir="ltr"
-                style={englishNumericStyle}
-              >
-                {lastLoginStr || "لم يسجل بعد"}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Active Task Preview Pill + Count Badge */}
-        <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.07]">
-          {topTask ? (
-            <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  topTask.status === "in_progress" ? "bg-cyan-400 animate-pulse" : "bg-amber-400"
-                }`}
-              />
-              <span className="text-[11px] font-bold text-slate-200 truncate">
-                {toEnglishDigits(topTask.title)}
-              </span>
-            </div>
-          ) : (
-            <div className="flex items-center gap-1.5 text-[11px] text-slate-500 font-medium">
-              <CheckCircle2 size={11} className="text-emerald-400/70 shrink-0" />
-              <span>لا توجد مهام نشطة</span>
-            </div>
-          )}
-
-          <span
-            className={`px-2 py-0.5 rounded-full font-mono text-[10px] font-extrabold border shrink-0 ${
-              activeTasks.length > 0
-                ? "bg-amber-500/15 border-amber-400/35 text-amber-200"
-                : "bg-white/[0.05] border-white/10 text-slate-400"
-            }`}
-            dir="ltr"
-            style={englishNumericStyle}
-          >
-            {fmtNum(activeTasks.length)}
-          </span>
-        </div>
-      </button>
-    );
-  };
 
   const renderDepartmentWing = (deptKey: Office360PrimaryDepartmentKey) => {
     const theme = WING_THEMES[deptKey];
@@ -575,11 +393,18 @@ export default function SpatialFloorplan360({
           </div>
         ) : (
           <div
-            className={`grid gap-3 ${
+            className={`grid auto-rows-fr gap-3 ${
               wingUsers.length > 1 ? "grid-cols-1 xl:grid-cols-2" : "grid-cols-1"
             }`}
           >
-            {wingUsers.map((u) => renderWorkstationDesk(u, theme))}
+            {wingUsers.map((u) => (
+              <EmployeeIdentityCard
+                key={u.id}
+                user={u}
+                roleBadgeClasses={theme.badgeClass}
+                onSelect={onSelectUser}
+              />
+            ))}
           </div>
         )}
       </section>
@@ -1083,8 +908,15 @@ export default function SpatialFloorplan360({
                   <p className="text-[11px] text-slate-400">أعضاء الفريق الإضافيون في المقر</p>
                 </div>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
-                {fallbackUsers.map((u) => renderWorkstationDesk(u, null))}
+              <div className="grid auto-rows-fr grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
+                {fallbackUsers.map((u) => (
+                  <EmployeeIdentityCard
+                    key={u.id}
+                    user={u}
+                    roleBadgeClasses="bg-white/10 border-white/20 text-slate-200"
+                    onSelect={onSelectUser}
+                  />
+                ))}
               </div>
             </section>
           )}

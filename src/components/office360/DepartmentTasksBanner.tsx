@@ -6,6 +6,7 @@ import { toEnglishDigits } from "@/lib/telegramLinking";
 import {
   OFFICE_360_TASK_PRIORITY_META,
   OFFICE_360_TASK_STATUS_META,
+  normalizeTaskPriority,
   type Office360Task,
   type Office360TaskStatus,
 } from "@/lib/office360";
@@ -73,10 +74,10 @@ export default function DepartmentTasksBanner({
                   </span>
                   <span
                     className={`px-1.5 py-0.5 rounded border font-bold ${
-                      OFFICE_360_TASK_PRIORITY_META[task.priority].classes
+                      OFFICE_360_TASK_PRIORITY_META[normalizeTaskPriority(task.priority)].classes
                     }`}
                   >
-                    {OFFICE_360_TASK_PRIORITY_META[task.priority].label}
+                    {OFFICE_360_TASK_PRIORITY_META[normalizeTaskPriority(task.priority)].label}
                   </span>
                   {task.due_date && (
                     <span
