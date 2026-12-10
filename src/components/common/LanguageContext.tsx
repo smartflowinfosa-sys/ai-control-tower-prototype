@@ -56,6 +56,7 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Navigation & Sidebar
     'nav.dashboard': 'الرئيسية (Dashboard)',
+    'nav.office360': 'Zahi workplace',
     'nav.exceptions': 'مركز الاستثناءات (Exceptions)',
     'nav.notifications': 'الإشعارات (Notifications)',
     'nav.operations': 'تقارير العمليات',
@@ -264,6 +265,7 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Navigation & Sidebar
     'nav.dashboard': 'Dashboard',
+    'nav.office360': 'Zahi workplace',
     'nav.exceptions': 'Exceptions Center',
     'nav.notifications': 'Notifications',
     'nav.operations': 'Operations Reports',

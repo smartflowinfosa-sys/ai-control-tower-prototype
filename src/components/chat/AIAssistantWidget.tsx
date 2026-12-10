@@ -120,6 +120,13 @@ export default function AIAssistantWidget() {
     }
   }, [sessionStatus]);
 
+  // Allow other modules (e.g. Office 360 Zahi Agent Office) to open the chat drawer programmatically
+  useEffect(() => {
+    const handleOpenEvent = () => setIsOpen(true);
+    window.addEventListener('zahi:open-agent-chat', handleOpenEvent);
+    return () => window.removeEventListener('zahi:open-agent-chat', handleOpenEvent);
+  }, []);
+
   // Initial load + 4-second live sync polling with Telegram while chat drawer is open
   useEffect(() => {
     if (!isOpen || sessionStatus !== 'authenticated') return;

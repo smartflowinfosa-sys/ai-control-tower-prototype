@@ -118,6 +118,10 @@ const MODULE_LABELS: Record<string, { label: string; badgeClass: string }> = {
     label: "إدارة المستخدمين",
     badgeClass: "bg-rose-500/15 border-rose-400/35 text-rose-200",
   },
+  office_360: {
+    label: "Zahi workplace",
+    badgeClass: "bg-teal-500/15 border-teal-400/35 text-teal-200",
+  },
 };
 
 function renderInlineDetailBadges(details: Record<string, unknown> | null): Array<{ label: string; value: string }> {

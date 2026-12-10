@@ -29,6 +29,7 @@ import {
   Ticket,
   Video,
   ShieldCheck,
+  Building2,
   type LucideIcon,
 } from 'lucide-react';
 import { useSession, signOut } from 'next-auth/react';
@@ -46,6 +47,7 @@ interface NavItem {
   labelKey: string;
   icon: LucideIcon;
   sectionKey?: SectionKey;
+  alwaysVisible?: boolean;
   children?: NavSubItem[];
 }
 
@@ -106,6 +108,7 @@ export default function Sidebar() {
 
   const allNavItems: NavItem[] = [
     { href: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard, sectionKey: 'dashboard' },
+    { href: '/office-360', labelKey: 'nav.office360', icon: Building2, alwaysVisible: true },
     {
       labelKey: 'nav.operations',
       icon: ClipboardList,
@@ -126,7 +129,7 @@ export default function Sidebar() {
   // - Other users: completely hide any section not in allowed_sections
   //   (and hide Operations parent group if neither reports_quantity nor reports_packaging is allowed)
   const navItems: NavItem[] = allNavItems.reduce<NavItem[]>((acc, item) => {
-    if (isSuperAdminOrAdmin) {
+    if (item.alwaysVisible || isSuperAdminOrAdmin) {
       acc.push(item);
       return acc;
     }
