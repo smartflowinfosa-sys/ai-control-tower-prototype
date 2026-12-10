@@ -76,6 +76,14 @@ function computeAllSuppliersRemainingBalance(
   return Number((totalRemaining + unmatchedOpenSum).toFixed(2));
 }
 
+function getRowTotalStock(row: Record<string, unknown>): number {
+  const hasSplit = row.main_stock != null || row.production_stock != null;
+  if (hasSplit) {
+    return Number(row.main_stock ?? 0) + Number(row.production_stock ?? 0);
+  }
+  return Number(row.current_stock ?? 0);
+}
+
 async function fetchDashboardData(): Promise<{
   kpis: DashboardLiveKpis;
   inventoryItems: DashboardInventoryRow[];
@@ -101,20 +109,31 @@ async function fetchDashboardData(): Promise<{
   if (supRes.error) console.error("[DashboardPage] suppliers query error:", supRes.error);
   if (histRes.error) console.error("[DashboardPage] inventory_consumption_history query error:", histRes.error);
 
-  const invRows = (invRes.data || []) as Array<Record<string, unknown>>;
+  const rawInvRows = (invRes.data || []) as Array<Record<string, unknown>>;
+  const hiddenAdminCodes = new Set(
+    rawInvRows
+      .filter((row) => row.is_admin_only === true)
+      .map((row) => String(row.item_code || "").trim().toUpperCase())
+      .filter(Boolean)
+  );
+  // Strictly exclude staging items (is_admin_only === true) from ALL KPIs, health gauges & alerts
+  const invRows = rawInvRows.filter((row) => row.is_admin_only !== true);
   const poRows = (poRes.data || []) as Array<Record<string, unknown>>;
   const payRows = (payRes.data || []) as Array<Record<string, unknown>>;
   const supRows = (supRes.data || []) as Array<Record<string, unknown>>;
-  const histRows = (histRes.data || []) as Array<Record<string, unknown>>;
+  const rawHistRows = (histRes.data || []) as Array<Record<string, unknown>>;
+  const histRows = rawHistRows.filter(
+    (row) => !hiddenAdminCodes.has(String(row.item_code || "").trim().toUpperCase())
+  );
 
-  // Card 1: نواقص المخزون (valid reorder_level > 0 and current_stock <= reorder_level)
+  // Card 1: نواقص المخزون (active items only, valid reorder_level > 0 and total_stock <= reorder_level)
   const shortageCount = invRows.filter((row) => {
     const rawReorder = row.reorder_level;
     if (rawReorder === null || rawReorder === undefined || rawReorder === "") return false;
     const reorderLevel = Number(rawReorder);
     if (!Number.isFinite(reorderLevel) || reorderLevel <= 0) return false;
-    const currentStock = Number(row.current_stock ?? 0);
-    return currentStock <= reorderLevel;
+    const totalStock = getRowTotalStock(row);
+    return totalStock <= reorderLevel;
   }).length;
 
   // Card 2: طلبات الموردين النشطة (deduplicated by po_number, excluding closed/archived statuses)
@@ -153,11 +172,12 @@ async function fetchDashboardData(): Promise<{
     item_code: String(row.item_code || "").trim().toUpperCase(),
     item_name_ar: String(row.item_name_ar || row.item_code || "").trim(),
     item_name_en: row.item_name_en ? String(row.item_name_en).trim() : undefined,
-    current_stock: Number(row.current_stock ?? 0),
+    current_stock: getRowTotalStock(row),
     reorder_level:
       row.reorder_level !== null && row.reorder_level !== undefined && row.reorder_level !== ""
         ? Number(row.reorder_level)
         : null,
+    is_admin_only: Boolean(row.is_admin_only),
   }));
 
   const consumptionHistory: DashboardConsumptionRow[] = histRows

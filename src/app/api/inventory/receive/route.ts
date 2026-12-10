@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
 import { logSessionAuditAction } from '@/lib/auditLog';
+import { isAdminRole } from '@/lib/permissions';
 
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
 
@@ -116,7 +117,7 @@ export async function POST(req: NextRequest) {
 
     const { data: dbItems, error: fetchError } = await supabaseAdmin
       .from('inventory_items')
-      .select('item_code, item_name_ar, main_stock, production_stock, current_stock, units_per_carton')
+      .select('item_code, item_name_ar, main_stock, production_stock, current_stock, units_per_carton, is_admin_only')
       .in('item_code', itemCodes);
 
     if (fetchError) {
@@ -138,7 +139,14 @@ export async function POST(req: NextRequest) {
       }
     >();
 
+    const actorIsAdmin = isAdminRole(actor.role);
     for (const row of dbItems || []) {
+      if (!actorIsAdmin && row.is_admin_only === true) {
+        return NextResponse.json(
+          { error: `الصنف (${row.item_code}) قيد التجهيز للإدارة فقط ولا يمكن استلامه حالياً.` },
+          { status: 403 }
+        );
+      }
       const cUpper = String(row.item_code || '').trim().toUpperCase();
       if (!cUpper) continue;
       dbMap.set(cUpper, {

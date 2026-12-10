@@ -30,6 +30,7 @@ export interface StocktakeComputedItem {
   transfers_out: number;
   total_expected_stock: number;
   current_stock: number;
+  is_admin_only?: boolean;
 }
 
 export interface StocktakeSessionItemRow {
@@ -115,14 +116,18 @@ function parseBoundaryDate(raw: string | null | undefined, bound: 'start' | 'end
 async function computeStocktakeBookSnapshot(
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
   periodStartIso: string,
-  periodEndIso: string
-): Promise<StocktakeComputedItem[]> {
+  periodEndIso: string,
+  includeAdminOnly = true
+): Promise<{
+  items: StocktakeComputedItem[];
+  hiddenAdminCodes: Set<string>;
+}> {
   const toDateYmd = dayjs(periodEndIso).tz(SAUDI_TZ).format('YYYY-MM-DD');
 
   const [itemsRes, adjustmentsRes, transfersRes, consumptionRes] = await Promise.all([
     supabaseAdmin
       .from('inventory_items')
-      .select('item_code, item_name_ar, item_name_en, main_stock, production_stock, current_stock, units_per_carton'),
+      .select('item_code, item_name_ar, item_name_en, main_stock, production_stock, current_stock, units_per_carton, is_admin_only'),
     supabaseAdmin
       .from('manual_adjustments_log')
       .select('item_code, adjustment_type, quantity, created_at')
@@ -201,11 +206,23 @@ async function computeStocktakeBookSnapshot(
     consumptionMap.set(code, (consumptionMap.get(code) || 0) + consumed);
   }
 
-  const sortedItems = [...(itemsRes.data || [])].sort((a, b) =>
-    compareItemCodes(a.item_code, b.item_code)
+  const rawDbItems = (itemsRes.data || []) as Array<Record<string, unknown>>;
+  const hiddenAdminCodes = new Set(
+    rawDbItems
+      .filter((row) => row.is_admin_only === true)
+      .map((row) => String(row.item_code || '').trim().toUpperCase())
+      .filter(Boolean)
   );
 
-  return sortedItems.map((item) => {
+  const visibleDbItems = includeAdminOnly
+    ? rawDbItems
+    : rawDbItems.filter((row) => row.is_admin_only !== true);
+
+  const sortedItems = [...visibleDbItems].sort((a, b) =>
+    compareItemCodes(String(a.item_code || ''), String(b.item_code || ''))
+  );
+
+  const computedItems: StocktakeComputedItem[] = sortedItems.map((item) => {
     const code = String(item.item_code || '').trim().toUpperCase();
     const main_stock = Math.round(Number(item.main_stock ?? 0));
     const production_stock = Math.round(Number(item.production_stock ?? 0));
@@ -235,8 +252,11 @@ async function computeStocktakeBookSnapshot(
       transfers_out,
       total_expected_stock,
       current_stock: Math.round(Number(item.current_stock ?? 0)),
+      is_admin_only: Boolean(item.is_admin_only),
     };
   });
+
+  return { items: computedItems, hiddenAdminCodes };
 }
 
 async function fetchStocktakeSessionsHistory(
@@ -362,10 +382,11 @@ export async function GET(req: NextRequest) {
     const periodEndIso =
       !parsedTo && rawPeriodEndIso < periodStartIso ? periodStartIso : rawPeriodEndIso;
 
-    const items = await computeStocktakeBookSnapshot(
+    const { items, hiddenAdminCodes } = await computeStocktakeBookSnapshot(
       supabaseAdmin,
       periodStartIso,
-      periodEndIso
+      periodEndIso,
+      isAdmin
     );
 
     const itemNameMap = new Map<string, string>();
@@ -411,26 +432,31 @@ export async function GET(req: NextRequest) {
           transfers_out: null,
           total_expected_stock: null,
           current_stock: null,
+          is_admin_only: false,
         }));
 
     const exposedSessions = isAdmin
       ? sessions
       : sessions.map((s) => ({
           ...s,
-          items: s.items.map((row) => ({
-            id: row.id,
-            session_id: row.session_id,
-            item_code: row.item_code,
-            item_name_ar: row.item_name_ar,
-            opening_stock: null,
-            manual_additions: null,
-            transfers_out: null,
-            manual_deductions: null,
-            expected_main_stock: null,
-            actual_counted_stock: row.actual_counted_stock,
-            variance: null,
-            created_at: row.created_at,
-          })),
+          items: s.items
+            .filter(
+              (row) => !hiddenAdminCodes.has(String(row.item_code || '').trim().toUpperCase())
+            )
+            .map((row) => ({
+              id: row.id,
+              session_id: row.session_id,
+              item_code: row.item_code,
+              item_name_ar: row.item_name_ar,
+              opening_stock: null,
+              manual_additions: null,
+              transfers_out: null,
+              manual_deductions: null,
+              expected_main_stock: null,
+              actual_counted_stock: row.actual_counted_stock,
+              variance: null,
+              created_at: row.created_at,
+            })),
         }));
 
     return NextResponse.json(
@@ -593,10 +619,12 @@ export async function POST(req: NextRequest) {
         : new Date(nowMs).toISOString();
 
     // STRICT READ-ONLY BOOK CALCULATION: never mutates inventory_items
-    const bookItems = await computeStocktakeBookSnapshot(
+    const actorIsAdmin = isAdminRole(actor.role);
+    const { items: bookItems } = await computeStocktakeBookSnapshot(
       supabaseAdmin,
       periodStartIso,
-      periodEndIso
+      periodEndIso,
+      actorIsAdmin
     );
     const bookMap = new Map<string, StocktakeComputedItem>();
     for (const bi of bookItems) {

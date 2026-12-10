@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
 import { logSessionAuditAction } from '@/lib/auditLog';
+import { isAdminRole } from '@/lib/permissions';
 
 const ALLOWED_DESTINATIONS = new Set(['production_stock']);
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
@@ -62,11 +63,19 @@ export async function GET() {
     }
 
     const supabaseAdmin = getSupabaseAdmin();
-    const { data, error } = await supabaseAdmin
-      .from('internal_transfers_log')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(100);
+    const [{ data, error }, { data: adminOnlyRows }] = await Promise.all([
+      supabaseAdmin
+        .from('internal_transfers_log')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(100),
+      isAdminRole(actor.role)
+        ? Promise.resolve({ data: [] as Array<{ item_code?: string }> })
+        : supabaseAdmin
+            .from('inventory_items')
+            .select('item_code')
+            .eq('is_admin_only', true),
+    ]);
 
     if (error) {
       return NextResponse.json(
@@ -75,7 +84,21 @@ export async function GET() {
       );
     }
 
-    return NextResponse.json({ data: data || [] }, { status: 200 });
+    const hiddenCodes = new Set(
+      (adminOnlyRows || [])
+        .map((r) => String(r.item_code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const visibleLogs = isAdminRole(actor.role)
+      ? data || []
+      : (data || []).filter(
+          (row) =>
+            !hiddenCodes.has(
+              String((row as { item_code?: unknown }).item_code || '').trim().toUpperCase()
+            )
+        );
+
+    return NextResponse.json({ data: visibleLogs }, { status: 200 });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unexpected server error';
     return NextResponse.json({ error: message }, { status: 500 });
@@ -127,9 +150,34 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const unitsPerCarton = CARTON_SIZES[itemCode] || 1;
-    const quantityUnits = rawCartons * unitsPerCarton;
     const supabaseAdmin = getSupabaseAdmin();
+    const { data: itemMeta, error: metaErr } = await supabaseAdmin
+      .from('inventory_items')
+      .select('item_code, is_admin_only, units_per_carton')
+      .eq('item_code', itemCode)
+      .maybeSingle();
+
+    if (metaErr) {
+      return NextResponse.json(
+        { error: `تعذر التحقق من الصنف (${itemCode}): ${metaErr.message}` },
+        { status: 500 }
+      );
+    }
+
+    if (!itemMeta || (!isAdminRole(actor.role) && itemMeta.is_admin_only === true)) {
+      return NextResponse.json(
+        { error: 'هذا الصنف غير متاح أو قيد التجهيز للإدارة فقط.' },
+        { status: itemMeta ? 403 : 404 }
+      );
+    }
+
+    const unitsPerCarton =
+      itemMeta.units_per_carton !== null &&
+      itemMeta.units_per_carton !== undefined &&
+      Number(itemMeta.units_per_carton) > 0
+        ? Number(itemMeta.units_per_carton)
+        : (CARTON_SIZES[itemCode] || 1);
+    const quantityUnits = rawCartons * unitsPerCarton;
 
     // Try atomic PostgreSQL RPC first
     const { data: rpcData, error: rpcError } = await supabaseAdmin.rpc(

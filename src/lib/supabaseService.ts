@@ -28,6 +28,7 @@ export interface SupabaseInventoryItem {
   last_restock_date?: string | null;
   cost_per_unit?: number;
   supplier_id?: string | null;
+  is_admin_only?: boolean;
   created_at?: string;
   supplier_items?: Array<{
     supplier_id: string;
@@ -163,7 +164,10 @@ export function sortSuppliersByDefault(list: SupabaseSupplier[]): SupabaseSuppli
 /**
  * Fetch all inventory items from the Supabase database with joined supplier mappings in a single query
  */
-export async function fetchInventoryItems(): Promise<SupabaseInventoryItem[]> {
+export async function fetchInventoryItems(options?: {
+  includeAdminOnly?: boolean;
+}): Promise<SupabaseInventoryItem[]> {
+  const includeAdminOnly = Boolean(options?.includeAdminOnly);
   const [invRes, supItemsRes, supsRes] = await Promise.all([
     supabase.from('inventory_items').select('*').order('item_code', { ascending: true }),
     supabase.from('supplier_items').select('supplier_id, inventory_item_code, price, is_available'),
@@ -208,13 +212,16 @@ export async function fetchInventoryItems(): Promise<SupabaseInventoryItem[]> {
     relsByCode.set(code, list);
   }
 
-  const data = (invRes.data || []).map((row: any) => {
-    const codeUpper = String(row.item_code || '').trim().toUpperCase();
-    return {
-      ...row,
-      supplier_items: relsByCode.get(codeUpper) || [],
-    };
-  });
+  const data = (invRes.data || [])
+    .filter((row: Record<string, unknown>) => includeAdminOnly || row.is_admin_only !== true)
+    .map((row: any) => {
+      const codeUpper = String(row.item_code || '').trim().toUpperCase();
+      return {
+        ...row,
+        is_admin_only: Boolean(row.is_admin_only),
+        supplier_items: relsByCode.get(codeUpper) || [],
+      };
+    });
 
   // Strictly preserve live current_stock, reorder_level, and consumed_quantity from Supabase.
   // Only map lead_time_days from joined supplier delivery_time_hours or LEAD_TIME_DAYS policy.
@@ -245,6 +252,7 @@ export async function fetchInventoryItems(): Promise<SupabaseInventoryItem[]> {
           : (CARTON_SIZES[codeUpper] || 1),
       reorder_level: Number(row.reorder_level ?? 0),
       consumed_quantity: Number(row.consumed_quantity ?? 0),
+      is_admin_only: Boolean(row.is_admin_only),
       lead_time_days: row.lead_time_days ?? policy.lead_time_days ?? derivedSupplierLeadDays,
     };
   });

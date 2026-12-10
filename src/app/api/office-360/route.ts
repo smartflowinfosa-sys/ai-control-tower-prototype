@@ -245,7 +245,7 @@ export async function GET() {
       canSeeInventory || canSeeProjects || canSeeKitchen
         ? supabaseAdmin
             .from('inventory_items')
-            .select('item_code, current_stock, reorder_level, main_stock, production_stock')
+            .select('item_code, current_stock, reorder_level, main_stock, production_stock, is_admin_only')
         : Promise.resolve({ data: null, error: null }),
       canSeeSuppliers || canSeeProjects
         ? supabaseAdmin.from('purchase_orders').select('po_number, supplier_id, status, is_archived')
@@ -363,16 +363,22 @@ export async function GET() {
     let productionAlertsCount: number | null = null;
 
     if (Array.isArray(invRes.data)) {
-      const invRows = invRes.data as Array<Record<string, unknown>>;
+      const invRows = (invRes.data as Array<Record<string, unknown>>).filter(
+        (row) => row.is_admin_only !== true
+      );
       const tracked = invRows.filter((row) => {
         const rl = Number(row.reorder_level);
         return Number.isFinite(rl) && rl > 0;
       });
+      const getRowTotal = (row: Record<string, unknown>) =>
+        row.main_stock != null || row.production_stock != null
+          ? Number(row.main_stock ?? 0) + Number(row.production_stock ?? 0)
+          : Number(row.current_stock ?? 0);
       const critical = tracked.filter(
-        (row) => Number(row.current_stock ?? 0) <= Number(row.reorder_level)
+        (row) => getRowTotal(row) <= Number(row.reorder_level)
       );
       const safe = tracked.filter(
-        (row) => Number(row.current_stock ?? 0) > Number(row.reorder_level)
+        (row) => getRowTotal(row) > Number(row.reorder_level)
       );
       const prodAlerts = invRows.filter((row) => Number(row.production_stock ?? 0) <= 0);
 

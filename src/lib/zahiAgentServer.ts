@@ -151,7 +151,7 @@ export async function buildRbacLiveContext(
       supabaseAdmin
         .from('inventory_items')
         .select(
-          'item_code, item_name_ar, item_name_en, current_stock, main_stock, production_stock, reorder_level, cost_per_unit, category_ar, units_per_carton'
+          'item_code, item_name_ar, item_name_en, current_stock, main_stock, production_stock, reorder_level, cost_per_unit, category_ar, units_per_carton, is_admin_only'
         )
         .order('item_code', { ascending: true }),
       supabaseAdmin
@@ -161,25 +161,42 @@ export async function buildRbacLiveContext(
         .limit(12),
     ]);
 
-    const itemList = Array.isArray(items) ? items : [];
-    const criticalShortages = itemList.filter((it) => {
+    const rawItems = Array.isArray(items) ? items : [];
+    const hiddenAdminCodes = new Set(
+      rawItems
+        .filter((it) => it.is_admin_only === true)
+        .map((it) => String(it.item_code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+    const activeItems = rawItems.filter((it) => it.is_admin_only !== true);
+    const recentLogs = (Array.isArray(logs) ? logs : []).filter(
+      (log) =>
+        user.isAdmin ||
+        !hiddenAdminCodes.has(String(log.item_code || '').trim().toUpperCase())
+    );
+    const getAgentTotalStock = (it: Record<string, unknown>) =>
+      it.main_stock != null || it.production_stock != null
+        ? Number(it.main_stock ?? 0) + Number(it.production_stock ?? 0)
+        : Number(it.current_stock ?? 0);
+
+    const criticalShortages = activeItems.filter((it) => {
       const reorder = Number(it.reorder_level ?? 0);
-      const stock = Number(it.current_stock ?? 0);
+      const stock = getAgentTotalStock(it);
       return reorder > 0 && stock <= reorder;
     });
-    const approachingLow = itemList.filter((it) => {
+    const approachingLow = activeItems.filter((it) => {
       const reorder = Number(it.reorder_level ?? 0);
-      const stock = Number(it.current_stock ?? 0);
+      const stock = getAgentTotalStock(it);
       return reorder > 0 && stock > reorder && stock <= reorder * 1.2;
     });
 
     context.inventory = {
-      total_items: itemList.length,
+      total_items: activeItems.length,
       critical_shortages_count: criticalShortages.length,
       critical_shortages: criticalShortages.map((it) => ({
         item_code: it.item_code,
         item_name_ar: it.item_name_ar,
-        current_stock: Number(it.current_stock ?? 0),
+        current_stock: getAgentTotalStock(it),
         main_stock: Number(it.main_stock ?? 0),
         production_stock: Number(it.production_stock ?? 0),
         reorder_level: Number(it.reorder_level ?? 0),
@@ -188,17 +205,28 @@ export async function buildRbacLiveContext(
       approaching_reorder: approachingLow.map((it) => ({
         item_code: it.item_code,
         item_name_ar: it.item_name_ar,
-        current_stock: Number(it.current_stock ?? 0),
+        current_stock: getAgentTotalStock(it),
         reorder_level: Number(it.reorder_level ?? 0),
       })),
-      all_items_summary: itemList.map((it) => ({
+      all_items_summary: activeItems.map((it) => ({
         item_code: it.item_code,
         item_name_ar: it.item_name_ar,
-        current_stock: Number(it.current_stock ?? 0),
+        current_stock: getAgentTotalStock(it),
         reorder_level: Number(it.reorder_level ?? 0),
         cost_per_unit: Number(it.cost_per_unit ?? 0),
       })),
-      recent_manual_adjustments: Array.isArray(logs) ? logs : [],
+      ...(user.isAdmin
+        ? {
+            staging_items_excluded_from_shortages: rawItems
+              .filter((it) => it.is_admin_only === true)
+              .map((it) => ({
+                item_code: it.item_code,
+                item_name_ar: it.item_name_ar,
+                is_admin_only: true,
+              })),
+          }
+        : {}),
+      recent_manual_adjustments: recentLogs,
     };
   }
 
@@ -438,7 +466,8 @@ export function canUserExecuteActionType(
 async function executeFallbackTableAction(
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
   action: PendingActionRecord,
-  executorName: string
+  executorName: string,
+  isAdmin = false
 ): Promise<{ success: boolean; message: string } | null> {
   const t = String(action.action_type || '').toLowerCase();
   const payload = (action.payload || {}) as Record<string, unknown>;
@@ -451,11 +480,11 @@ async function executeFallbackTableAction(
     }
     const { data: item } = await supabaseAdmin
       .from('inventory_items')
-      .select('item_code, item_name_ar, current_stock')
+      .select('item_code, item_name_ar, current_stock, is_admin_only')
       .eq('item_code', itemCode)
       .maybeSingle();
-    if (!item) {
-      return { success: false, message: `الصنف (${itemCode}) غير موجود بالمخزون.` };
+    if (!item || (!isAdmin && item.is_admin_only === true)) {
+      return { success: false, message: `الصنف (${itemCode}) غير موجود أو غير متاح لصلاحياتك.` };
     }
     const prevStock = Number(item.current_stock ?? 0);
     const nextStock = Math.max(0, prevStock + rawDelta);
@@ -530,6 +559,29 @@ export async function executePendingActionViaRpc(
     };
   }
 
+  if (!executor.isAdmin) {
+    const targetPayload = (action.payload || {}) as Record<string, unknown>;
+    const targetCode = String(
+      targetPayload.item_code || targetPayload.inventory_item_code || ''
+    )
+      .trim()
+      .toUpperCase();
+    if (targetCode) {
+      const { data: invCheck } = await supabaseAdmin
+        .from('inventory_items')
+        .select('item_code, is_admin_only')
+        .ilike('item_code', targetCode)
+        .maybeSingle();
+      if (invCheck?.is_admin_only === true) {
+        return {
+          success: false,
+          status: 'failed',
+          message: `معذرة، الصنف (${targetCode}) قيد التجهيز للإدارة فقط ولا يمكنك تنفيذ عمليات عليه.`,
+        };
+      }
+    }
+  }
+
   const rpcRes = await supabaseAdmin.rpc('zahi_agent_execute_action', {
     p_action_id: action.id,
   });
@@ -570,7 +622,8 @@ export async function executePendingActionViaRpc(
   const fallbackResult = await executeFallbackTableAction(
     supabaseAdmin,
     action,
-    executor.displayName
+    executor.displayName,
+    executor.isAdmin
   );
   if (fallbackResult && fallbackResult.success) {
     await supabaseAdmin

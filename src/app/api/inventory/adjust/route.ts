@@ -7,6 +7,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { compareItemCodes, STANDARD_ITEM_CODES } from '@/constants/inventoryCodes';
 import { logSessionAuditAction } from '@/lib/auditLog';
+import { isAdminRole } from '@/lib/permissions';
 
 dayjs.extend(utc);
 dayjs.extend(timezone);
@@ -478,18 +479,21 @@ export async function POST(request: NextRequest) {
 
     // Resolve authenticated employee name securely from active NextAuth session
     let sessionEmployeeName = '';
+    let actorIsAdmin = false;
     let activeSession: { user?: Record<string, unknown> | null } | null = null;
     try {
       const session = await getServerSession(authOptions);
       if (session?.user) {
         activeSession = session as { user?: Record<string, unknown> | null };
         const u = session.user as {
+          role?: string;
           name_ar?: string;
           name_en?: string;
           name?: string | null;
           username?: string;
           email?: string;
         };
+        actorIsAdmin = isAdminRole(String(u.role || '').trim().toUpperCase());
         sessionEmployeeName = (
           u.name_ar ||
           u.name_en ||
@@ -524,6 +528,38 @@ export async function POST(request: NextRequest) {
     }
 
     const defaultEmployeeName = effectiveEmployeeName;
+
+    // Enforce is_admin_only restriction: non-admin users cannot adjust staging items
+    if (!actorIsAdmin) {
+      const requestedCodes = Array.from(
+        new Set(
+          rawItems
+            .map((raw) =>
+              typeof raw?.item_code === 'string' ? raw.item_code.trim().toUpperCase() : ''
+            )
+            .filter(Boolean)
+        )
+      );
+      if (requestedCodes.length > 0) {
+        const supabaseCheck = getSupabaseAdmin();
+        const { data: hiddenRows } = await supabaseCheck
+          .from('inventory_items')
+          .select('item_code, is_admin_only')
+          .in('item_code', requestedCodes)
+          .eq('is_admin_only', true);
+        if (hiddenRows && hiddenRows.length > 0) {
+          const blockedList = hiddenRows.map((r) => String(r.item_code || '')).join(', ');
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Forbidden Staging Item',
+              message: `الأصناف (${blockedList}) قيد التجهيز للإدارة فقط ولا يمكن تعديلها حالياً.`,
+            },
+            { status: 403 }
+          );
+        }
+      }
+    }
 
     // Phase 1: Validate all items & enforce Smart Block / Cut-off Time rule atomically before writing to DB
     const validatedItems: ValidatedAdjustmentItem[] = [];

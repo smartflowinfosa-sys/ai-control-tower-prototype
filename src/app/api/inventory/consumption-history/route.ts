@@ -1,4 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth/next';
+import { authOptions } from '@/lib/auth';
+import { isAdminRole } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 
 interface HistoryRow {
@@ -40,6 +43,11 @@ function getDatesBetween(startDate: string, endDate: string): string[] {
 
 export async function GET(request: NextRequest) {
   try {
+    const session = (await getServerSession(authOptions).catch(() => null)) as
+      | { user?: { role?: unknown } }
+      | null;
+    const isAdmin = isAdminRole(String(session?.user?.role || '').trim().toUpperCase());
+
     const { searchParams } = request.nextUrl;
     const itemCode = searchParams.get('item_code')?.trim().toUpperCase();
     const rawStartDate = searchParams.get('start_date')?.trim();
@@ -66,21 +74,44 @@ export async function GET(request: NextRequest) {
 
     const supabase = getSupabaseAdmin();
 
-    // 1. Fetch current stock for items from inventory_items
+    // 1. Fetch current stock for items from inventory_items (respecting is_admin_only)
     const { data: invItems } = await supabase
       .from('inventory_items')
-      .select('item_code, current_stock');
+      .select('item_code, current_stock, is_admin_only');
+
+    const hiddenAdminCodes = new Set(
+      (invItems || [])
+        .filter((i) => i.is_admin_only === true)
+        .map((i) => String(i.item_code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+
+    if (!isAdmin && itemCode && hiddenAdminCodes.has(itemCode)) {
+      return NextResponse.json({
+        success: true,
+        data: [],
+        consumptionByItem: {},
+      });
+    }
+
+    const visibleInvItems = (invItems || []).filter(
+      (i) => isAdmin || i.is_admin_only !== true
+    );
 
     const stockByItem = new Map<string, number>(
-      (invItems || []).map((i) => [String(i.item_code).toUpperCase(), Number(i.current_stock ?? 0)])
-    );
-
-    const allInventoryCodes = Array.from(
-      new Set([
-        ...MASTER_CODES,
-        ...(invItems || []).map((i) => String(i.item_code).toUpperCase()),
+      visibleInvItems.map((i) => [
+        String(i.item_code).trim().toUpperCase(),
+        Number(i.current_stock ?? 0),
       ])
     );
+
+    const visibleMasterCodes = MASTER_CODES.filter((c) => !hiddenAdminCodes.has(c));
+    const allInventoryCodes = Array.from(
+      new Set([
+        ...visibleMasterCodes,
+        ...visibleInvItems.map((i) => String(i.item_code).trim().toUpperCase()),
+      ])
+    ).filter(Boolean);
 
     const targetItems = itemCode ? [itemCode] : allInventoryCodes;
 
@@ -105,15 +136,17 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ success: false, error: histError.message }, { status: 500 });
     }
 
-    const existingRows: HistoryRow[] = (existingData || []).map((row) => ({
-      id: Number(row.id),
-      item_code: String(row.item_code || '').toUpperCase(),
-      target_date: String(row.target_date || ''),
-      balance_before: Number(row.balance_before ?? 0),
-      quantity_consumed: Number(row.quantity_consumed ?? 0),
-      balance_after: Number(row.balance_after ?? 0),
-      created_at: row.created_at,
-    }));
+    const existingRows: HistoryRow[] = (existingData || [])
+      .map((row) => ({
+        id: Number(row.id),
+        item_code: String(row.item_code || '').trim().toUpperCase(),
+        target_date: String(row.target_date || ''),
+        balance_before: Number(row.balance_before ?? 0),
+        quantity_consumed: Number(row.quantity_consumed ?? 0),
+        balance_after: Number(row.balance_after ?? 0),
+        created_at: row.created_at,
+      }))
+      .filter((row) => isAdmin || !hiddenAdminCodes.has(row.item_code));
 
     const existingMap = new Map<string, HistoryRow>();
     for (const r of existingRows) {
@@ -288,11 +321,12 @@ export async function GET(request: NextRequest) {
 
     // 8. Aggregate total quantity_consumed per item_code for the filtered range
     const consumptionByItem: Record<string, number> = {};
-    for (const code of MASTER_CODES) {
+    for (const code of targetItems) {
       consumptionByItem[code] = 0;
     }
     for (const row of filteredRows) {
       const c = row.item_code;
+      if (!isAdmin && hiddenAdminCodes.has(c)) continue;
       consumptionByItem[c] = (consumptionByItem[c] || 0) + Number(row.quantity_consumed || 0);
     }
 

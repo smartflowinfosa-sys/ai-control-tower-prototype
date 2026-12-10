@@ -1,5 +1,8 @@
 import dynamic from 'next/dynamic';
 import { unstable_cache } from 'next/cache';
+import { getServerSession } from 'next-auth/next';
+import { authOptions } from '@/lib/auth';
+import { isAdminRole } from '@/lib/permissions';
 import {
   fetchSuppliers,
   fetchInventoryItems,
@@ -27,9 +30,15 @@ const getCachedSuppliers = unstable_cache(
   { revalidate: 60, tags: ['suppliers'] }
 );
 
-const getCachedInventoryItems = unstable_cache(
-  async () => fetchInventoryItems(),
-  ['inventory-items-with-suppliers'],
+const getCachedInventoryItemsAdmin = unstable_cache(
+  async () => fetchInventoryItems({ includeAdminOnly: true }),
+  ['inventory-items-with-suppliers-admin'],
+  { revalidate: 60, tags: ['inventory-items', 'supplier-items'] }
+);
+
+const getCachedInventoryItemsPublic = unstable_cache(
+  async () => fetchInventoryItems({ includeAdminOnly: false }),
+  ['inventory-items-with-suppliers-public'],
   { revalidate: 60, tags: ['inventory-items', 'supplier-items'] }
 );
 
@@ -46,6 +55,11 @@ const getCachedSupplierItems = unstable_cache(
 );
 
 export default async function SuppliersPage() {
+  const session = (await getServerSession(authOptions)) as {
+    user?: { role?: unknown };
+  } | null;
+  const isAdmin = isAdminRole(String(session?.user?.role || '').trim().toUpperCase());
+
   let initialSuppliers: SupabaseSupplier[] = [];
   let initialInventoryItems: SupabaseInventoryItem[] = [];
   let initialPurchaseOrders: SupabasePurchaseOrder[] = [];
@@ -55,7 +69,7 @@ export default async function SuppliersPage() {
   try {
     const [sups, items, pos, supplierItems] = await Promise.all([
       getCachedSuppliers(),
-      getCachedInventoryItems().catch((err) => {
+      (isAdmin ? getCachedInventoryItemsAdmin() : getCachedInventoryItemsPublic()).catch((err) => {
         console.error('[SuppliersPage] getCachedInventoryItems error:', err);
         return [];
       }),

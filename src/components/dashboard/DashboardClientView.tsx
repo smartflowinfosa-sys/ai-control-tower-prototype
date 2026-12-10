@@ -28,6 +28,7 @@ export interface DashboardInventoryRow {
   item_name_en?: string;
   current_stock: number;
   reorder_level: number | null;
+  is_admin_only?: boolean;
 }
 
 export interface DashboardConsumptionRow {

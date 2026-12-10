@@ -20,6 +20,7 @@ import {
 import { triggerLowStockEmail } from '@/lib/notifications';
 import { Building2, Check, X, AlertTriangle, RefreshCw, PackageCheck, UploadCloud, FileText, CheckCircle2, Loader2, ArrowUpRight, Sparkles, ArrowUpDown, ChevronDown, Clock, Calendar, SlidersHorizontal, PlusCircle, MinusCircle, Scale, Search, Package, ShieldAlert, User, ArrowLeftRight, ClipboardCheck } from 'lucide-react';
 import { useSession } from 'next-auth/react';
+import { isAdminRole } from '@/lib/permissions';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
@@ -119,6 +120,16 @@ const formatDisplayDate = (isoDate: string | null | undefined): string => {
   }
   return clean;
 };
+
+const getItemTotalStock = (item: SupabaseInventoryItem): number => {
+  if (item.main_stock != null || item.production_stock != null) {
+    return Number(item.main_stock ?? 0) + Number(item.production_stock ?? 0);
+  }
+  return Number(item.current_stock ?? 0);
+};
+
+const getItemNumericSuffix = (itemCode: string): number =>
+  parseInt(String(itemCode || '').replace(/\D/g, ''), 10) || 0;
 
 // Helper to infer or categorize items from Arabic name
 const getItemCategory = (name: string): string => {
@@ -250,18 +261,33 @@ interface InventoryClientProps {
   initialPurchaseOrders?: SupabasePurchaseOrder[];
   initialSupplierMappings?: Record<string, Array<{ id: string; name: string }>>;
   fetchError?: string | null;
+  initialIsAdmin?: boolean;
 }
 
 export default function InventoryClient({
   initialItems = [],
   initialPurchaseOrders = [],
   initialSupplierMappings = {},
-  fetchError
+  fetchError,
+  initialIsAdmin = false,
 }: InventoryClientProps) {
   const { lang, t } = useLanguage();
+  const { data: session } = useSession();
+  const sessionRoleUpper = String(
+    (session?.user as { role?: string } | undefined)?.role || ''
+  )
+    .trim()
+    .toUpperCase();
+  const isAdminStrict = session?.user
+    ? isAdminRole(sessionRoleUpper)
+    : initialIsAdmin;
+
   const [inventoryItems, setInventoryItems] = useState<SupabaseInventoryItem[]>(() =>
     initialItems && initialItems.length > 0
-      ? initialItems.map(normalizeLiveInventoryItem).sort((a, b) => compareItemCodes(a.item_code, b.item_code))
+      ? initialItems
+          .filter((item) => isAdminStrict || item.is_admin_only !== true)
+          .map(normalizeLiveInventoryItem)
+          .sort((a, b) => compareItemCodes(a.item_code, b.item_code))
       : []
   );
   const [isLoadingInventory, setIsLoadingInventory] = useState<boolean>(
@@ -269,16 +295,21 @@ export default function InventoryClient({
   );
   const [liveFetchError, setLiveFetchError] = useState<string | null>(fetchError || null);
 
-  // Fire the low-stock email hook once per item when it breaches its DB reorder_level.
+  // Fire the low-stock email hook once per active (non-staging) item when it breaches its DB reorder_level.
   const notifiedCodes = useRef<Set<string>>(new Set());
   useEffect(() => {
     inventoryItems.forEach(item => {
       const code = item.item_code.toUpperCase();
+      if (item.is_admin_only === true) {
+        notifiedCodes.current.delete(code);
+        return;
+      }
       const reorderLevel = Number(item.reorder_level ?? 0);
-      if (item.current_stock <= reorderLevel) {
+      const totalStock = getItemTotalStock(item);
+      if (totalStock <= reorderLevel) {
         if (!notifiedCodes.current.has(code)) {
           notifiedCodes.current.add(code);
-          triggerLowStockEmail(code, item.item_name_ar, item.current_stock, reorderLevel);
+          triggerLowStockEmail(code, item.item_name_ar, totalStock, reorderLevel);
         }
       } else {
         notifiedCodes.current.delete(code);
@@ -288,8 +319,8 @@ export default function InventoryClient({
 
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [searchQuery, setSearchQuery] = useState<string>('');
-  type SmartPOSortOption = 'default_priority' | 'highest_stock' | 'most_consumed';
-  const [sortBy, setSortBy] = useState<SmartPOSortOption>('default_priority');
+  type SmartPOSortOption = 'default' | 'highest_stock' | 'lowest_stock' | 'most_consumed';
+  const [sortBy, setSortBy] = useState<SmartPOSortOption>('default');
   const [selectedItemForPO, setSelectedItemForPO] = useState<SupabaseInventoryItem | null>(null);
   const [poQuantity, setPoQuantity] = useState<number>(10);
   const [itemSuppliers, setItemSuppliers] = useState<Record<string, Array<{ id: string; name: string }>>>(
@@ -327,6 +358,7 @@ export default function InventoryClient({
 
   // PDF Report Single Date Filter State (specifically for daily PDF Export, defaults strictly to Today's date)
   const [pdfReportDate, setPdfReportDate] = useState<string>(() => getDateStringDaysAgo(0));
+  const reportDateInputRef = useRef<HTMLInputElement | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [isExportingItemPdf, setIsExportingItemPdf] = useState<boolean>(false);
 
@@ -385,8 +417,9 @@ export default function InventoryClient({
     setLiveFetchError(null);
     try {
       void fetchAllItemsConsumption().then(map => setTotalHistoricalConsumption(map));
-      const liveRows = await fetchInventoryItems();
+      const liveRows = await fetchInventoryItems({ includeAdminOnly: isAdminStrict });
       const normalized = liveRows
+        .filter(item => isAdminStrict || item.is_admin_only !== true)
         .map(normalizeLiveInventoryItem)
         .sort((a, b) => compareItemCodes(a.item_code, b.item_code));
       setInventoryItems(normalized);
@@ -402,14 +435,15 @@ export default function InventoryClient({
     } finally {
       setIsLoadingInventory(false);
     }
-  }, []);
+  }, [isAdminStrict]);
 
   useEffect(() => {
     let isMounted = true;
-    fetchInventoryItems()
+    fetchInventoryItems({ includeAdminOnly: isAdminStrict })
       .then(liveRows => {
         if (!isMounted) return;
         const normalized = liveRows
+          .filter(item => isAdminStrict || item.is_admin_only !== true)
           .map(normalizeLiveInventoryItem)
           .sort((a, b) => compareItemCodes(a.item_code, b.item_code));
         setInventoryItems(normalized);
@@ -433,7 +467,7 @@ export default function InventoryClient({
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [isAdminStrict]);
   const [isLoadingSuppliers, setIsLoadingSuppliers] = useState<boolean>(false);
   const [selectedSupplier, setSelectedSupplier] = useState<string>('');
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState<boolean>(false);
@@ -445,6 +479,48 @@ export default function InventoryClient({
       : getSessionPurchaseOrders()
   );
   const [successToast, setSuccessToast] = useState<string | null>(null);
+  const [activatingItemCode, setActivatingItemCode] = useState<string | null>(null);
+
+  const handleActivateStagingItem = async (itemCode: string, itemName: string) => {
+    if (!isAdminStrict) return;
+    const codeUpper = itemCode.trim().toUpperCase();
+    setActivatingItemCode(codeUpper);
+    try {
+      const res = await fetch('/api/inventory/visibility', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ item_code: codeUpper, is_admin_only: false }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+        message?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'تعذر تفعيل وإظهار الصنف');
+      }
+      setInventoryItems((prev) =>
+        prev.map((it) =>
+          it.item_code.toUpperCase() === codeUpper
+            ? { ...it, is_admin_only: false }
+            : it
+        )
+      );
+      setSuccessToast(
+        `تم تفعيل وإظهار الصنف (${itemName}) للفريق ودورة الاستهلاك بنجاح`
+      );
+      setTimeout(() => {
+        setSuccessToast(null);
+      }, 4500);
+      void refreshLiveInventory();
+    } catch (err: unknown) {
+      setLiveFetchError(
+        err instanceof Error ? err.message : 'تعذر تفعيل وإظهار الصنف'
+      );
+    } finally {
+      setActivatingItemCode(null);
+    }
+  };
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [isCreatingPO, setIsCreatingPO] = useState<boolean>(false);
 
@@ -533,7 +609,6 @@ export default function InventoryClient({
   }, [purchaseOrders, inventoryItems]);
 
   // Strict Session Authentication: Only authenticated NextAuth sessions can create or execute POs
-  const { data: session } = useSession();
   const authenticatedUser = useMemo(() => getAuthenticatedPOUser(session, lang), [session, lang]);
   const isAuthorized = Boolean(authenticatedUser);
 
@@ -1519,10 +1594,18 @@ export default function InventoryClient({
     [unreplenished]
   );
 
-  // Smart Auto PO Sorting Engine (strictly driven by live current_stock, reorder_level & consumed_quantity from Supabase)
+  // Smart Auto PO Sorting Engine (default: numeric P1 -> P13, plus highest/lowest stock & most consumed)
   const sortedTableItems = [...filteredItems].sort((a, b) => {
     if (sortBy === 'highest_stock') {
-      return (b.current_stock ?? 0) - (a.current_stock ?? 0);
+      const stockDiff = getItemTotalStock(b) - getItemTotalStock(a);
+      if (stockDiff !== 0) return stockDiff;
+      return getItemNumericSuffix(a.item_code) - getItemNumericSuffix(b.item_code);
+    }
+
+    if (sortBy === 'lowest_stock') {
+      const stockDiff = getItemTotalStock(a) - getItemTotalStock(b);
+      if (stockDiff !== 0) return stockDiff;
+      return getItemNumericSuffix(a.item_code) - getItemNumericSuffix(b.item_code);
     }
 
     if (sortBy === 'most_consumed') {
@@ -1531,46 +1614,27 @@ export default function InventoryClient({
       if (consumedB !== consumedA) {
         return consumedB - consumedA;
       }
-      return compareItemCodes(a.item_code, b.item_code);
+      return getItemNumericSuffix(a.item_code) - getItemNumericSuffix(b.item_code);
     }
 
-    // Default Priority Sorting Hierarchy:
-    const minA = Number(a.reorder_level ?? 0);
-    const minB = Number(b.reorder_level ?? 0);
-    const isCriticalA = (a.current_stock ?? 0) <= minA;
-    const isCriticalB = (b.current_stock ?? 0) <= minB;
-
-    // 1. Critical items (current_stock <= reorder_level) MUST appear at the very top
-    if (isCriticalA && !isCriticalB) return -1;
-    if (!isCriticalA && isCriticalB) return 1;
-
-    // 2. Among critical items:
-    if (isCriticalA && isCriticalB) {
-      // Sort by lead_time_days in DESCENDING order (items taking longest to arrive are first)
-      const leadA = a.lead_time_days ?? 0;
-      const leadB = b.lead_time_days ?? 0;
-      if (leadB !== leadA) {
-        return leadB - leadA;
-      }
-      // 3. Then sort by consumed_quantity in DESCENDING order (highest consumption first)
-      const consumedA = getItemConsumedQuantity(a);
-      const consumedB = getItemConsumedQuantity(b);
-      if (consumedB !== consumedA) {
-        return consumedB - consumedA;
-      }
-      return compareItemCodes(a.item_code, b.item_code);
-    }
-
-    // 4. For non-critical items, sort by consumed_quantity DESCENDING, then standard P-code
-    const consumedA = getItemConsumedQuantity(a);
-    const consumedB = getItemConsumedQuantity(b);
-    if (consumedB !== consumedA) {
-      return consumedB - consumedA;
-    }
+    // Default: strict ascending numeric order by item_code (P1, P2, ..., P10, P11, P12, P13)
+    const numDiff = getItemNumericSuffix(a.item_code) - getItemNumericSuffix(b.item_code);
+    if (numDiff !== 0) return numDiff;
     return compareItemCodes(a.item_code, b.item_code);
   });
 
-  const lowStockCount = inventoryItems.filter(i => i.current_stock <= Number(i.reorder_level ?? 0)).length;
+  // Strictly exclude staging items (is_admin_only === true) from ALL KPI counts & coverage metrics
+  const activeOperationalItems = useMemo(
+    () => inventoryItems.filter((item) => item.is_admin_only !== true),
+    [inventoryItems]
+  );
+  const stagingItemsCount = Math.max(
+    0,
+    inventoryItems.length - activeOperationalItems.length
+  );
+  const lowStockCount = activeOperationalItems.filter(
+    (i) => getItemTotalStock(i) <= Number(i.reorder_level ?? 0)
+  ).length;
 
   /**
    * PDF Export for Daily Consumption Report (Physical Cross-Check Report):
@@ -1637,9 +1701,12 @@ export default function InventoryClient({
         balance_after: number;
       }> = [];
 
-      // A. Populate from STANDARD_ITEM_CODES (P1 to P11)
+      // A. Populate from STANDARD_ITEM_CODES (P1 to P11) excluding hidden staging items for non-admins
       for (const stdItem of STANDARD_ITEM_CODES) {
         const code = stdItem.code.toUpperCase();
+        if (!isAdminStrict && invItemByCode.size > 0 && !invItemByCode.has(code)) {
+          continue;
+        }
         handledCodes.add(code);
         const invItem = invItemByCode.get(code);
         const rowsForCode = itemsByCode.get(code);
@@ -2653,6 +2720,9 @@ export default function InventoryClient({
               setSuccessToast(null);
             }, 4500);
           }}
+          onVisibilityChanged={() => {
+            void refreshLiveInventory();
+          }}
         />
       )}
 
@@ -2666,10 +2736,17 @@ export default function InventoryClient({
             {isLoadingInventory && inventoryItems.length === 0 ? (
               <Loader2 className="w-6 h-6 animate-spin text-white/70" />
             ) : (
-              toEnglishDigits(inventoryItems.length)
+              toEnglishDigits(activeOperationalItems.length)
             )}
           </div>
-          <div className="text-xs text-white/80 font-semibold mt-1 drop-shadow-sm">{t('inventory.kpiTotalItemsDesc')}</div>
+          <div className="text-xs text-white/80 font-semibold mt-1 drop-shadow-sm">
+            <span>{t('inventory.kpiTotalItemsDesc')}</span>
+            {isAdminStrict && stagingItemsCount > 0 && (
+              <span className="text-amber-200/80 ms-1.5 font-medium">
+                (+ {toEnglishDigits(stagingItemsCount)} قيد التجهيز)
+              </span>
+            )}
+          </div>
         </div>
 
         <div className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] rounded-2xl p-6 flex flex-col justify-between transition-all duration-200">
@@ -2696,7 +2773,9 @@ export default function InventoryClient({
             {isLoadingInventory && inventoryItems.length === 0 ? (
               <Loader2 className="w-6 h-6 animate-spin text-white/70" />
             ) : (
-              inventoryItems.length > 0 ? `${Math.round(((inventoryItems.length - lowStockCount) / inventoryItems.length) * 100)}%` : '0%'
+              activeOperationalItems.length > 0
+                ? `${Math.round(((activeOperationalItems.length - lowStockCount) / activeOperationalItems.length) * 100)}%`
+                : '0%'
             )}
           </div>
           <div className="text-xs text-white/80 font-semibold mt-1 drop-shadow-sm">{t('inventory.kpiCoverageDesc')}</div>
@@ -2773,23 +2852,53 @@ export default function InventoryClient({
                 <span className="font-bold text-[11px] text-white/80 shrink-0">
                   {lang === 'en' ? 'Date:' : 'تاريخ التقرير:'}
                 </span>
-                <input
-                  type="date"
-                  lang="en"
+                <div
+                  onClick={() => {
+                    const inputEl = reportDateInputRef.current;
+                    if (!inputEl) return;
+                    try {
+                      if (typeof inputEl.showPicker === 'function') {
+                        inputEl.showPicker();
+                      } else {
+                        inputEl.focus();
+                        inputEl.click();
+                      }
+                    } catch {
+                      inputEl.focus();
+                    }
+                  }}
+                  className="relative inline-flex items-center justify-between gap-2 min-w-[122px] bg-black/30 hover:bg-black/40 border border-white/20 focus-within:ring-1 focus-within:ring-emerald-400 rounded-lg px-2.5 py-0.5 cursor-pointer"
                   dir="ltr"
-                  min="2026-11-07"
-                  value={toEnglishDigitsStr(pdfReportDate)}
-                  onChange={(e) => {
-                    const val = toEnglishDigitsStr(e.target.value);
-                    setPdfReportDate(val && val < '2026-11-07' ? '2026-11-07' : val);
-                  }}
-                  style={{
-                    fontVariantNumeric: 'tabular-nums',
-                    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
-                  }}
-                  className="bg-black/30 hover:bg-black/40 border border-white/20 rounded-lg px-2.5 py-0.5 text-xs font-bold text-white focus:outline-none focus:ring-1 focus:ring-emerald-400 cursor-pointer [color-scheme:dark]"
                   title={lang === 'en' ? 'Report Date' : 'تاريخ التقرير'}
-                />
+                >
+                  <input
+                    ref={reportDateInputRef}
+                    type="date"
+                    lang="en-GB"
+                    dir="ltr"
+                    min="2026-11-07"
+                    value={toEnglishDigitsStr(pdfReportDate)}
+                    onChange={(e) => {
+                      const val = toEnglishDigitsStr(e.target.value);
+                      setPdfReportDate(val && val < '2026-11-07' ? '2026-11-07' : val);
+                    }}
+                    className="absolute inset-0 w-full h-full opacity-0 cursor-pointer [color-scheme:dark]"
+                    aria-label={lang === 'en' ? 'Report Date' : 'تاريخ التقرير'}
+                  />
+                  <span
+                    className="pointer-events-none select-none font-mono text-xs font-bold text-white tracking-wider"
+                    dir="ltr"
+                    lang="en-GB"
+                    style={{
+                      fontVariantNumeric: 'tabular-nums',
+                      fontFeatureSettings: '"locl" 0, "lnum" 1, "tnum" 1',
+                      fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                    }}
+                  >
+                    {formatDisplayDate(pdfReportDate) || 'DD/MM/YYYY'}
+                  </span>
+                  <Calendar className="w-3 h-3 text-white/60 shrink-0 pointer-events-none" />
+                </div>
               </div>
 
               <button
@@ -2821,11 +2930,14 @@ export default function InventoryClient({
                   onChange={(e) => setSortBy(e.target.value as SmartPOSortOption)}
                   className="bg-white/10 hover:bg-white/15 border border-white/20 rounded-xl px-3.5 py-2 text-xs font-bold text-white focus:outline-none focus:ring-2 focus:ring-white/25 cursor-pointer appearance-none pe-8"
                 >
-                  <option value="default_priority" className="bg-slate-900 text-white font-bold">
-                    الأولوية الافتراضية
+                  <option value="default" className="bg-slate-900 text-white font-bold">
+                    الترتيب الافتراضي (P1 - P13)
                   </option>
                   <option value="highest_stock" className="bg-slate-900 text-white font-bold">
                     الأعلى رصيداً
+                  </option>
+                  <option value="lowest_stock" className="bg-slate-900 text-white font-bold">
+                    الأقل رصيداً
                   </option>
                   <option value="most_consumed" className="bg-slate-900 text-white font-bold">
                     الأكثر استهلاكاً
@@ -2894,11 +3006,16 @@ export default function InventoryClient({
                       : String(po.itemId).toUpperCase() === code
                   ).length;
                   const reorderLevel = Number(item.reorder_level ?? 0);
-                  const isCritical = item.current_stock <= reorderLevel;
+                  const isStagingItem = item.is_admin_only === true;
+                  const totalStock = getItemTotalStock(item);
+                  const isCritical = !isStagingItem && totalStock <= reorderLevel;
                   const leadDays = item.lead_time_days;
                   const mainStock = Number(item.main_stock ?? item.current_stock ?? 0);
                   const productionStock = Number(item.production_stock ?? 0);
-                  const cartonSize = CARTON_SIZES[code] || 1;
+                  const cartonSize =
+                    Number(item.units_per_carton) > 0
+                      ? Number(item.units_per_carton)
+                      : CARTON_SIZES[code] || 1;
 
                   return (
                     <tr
@@ -2922,6 +3039,24 @@ export default function InventoryClient({
                             </span>
                           )}
                           <span>{getItemDisplayName(item)}</span>
+                          {isAdminStrict && item.is_admin_only === true && (
+                            <div className="inline-flex flex-wrap items-center gap-1.5 shrink-0">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 border border-amber-400/35 text-amber-200 whitespace-nowrap">
+                                قيد التجهيز (مخفي عن الفريق)
+                              </span>
+                              <button
+                                type="button"
+                                disabled={activatingItemCode === code}
+                                onClick={() => void handleActivateStagingItem(code, getItemDisplayName(item))}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 transition-all cursor-pointer disabled:opacity-50"
+                              >
+                                {activatingItemCode === code ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : null}
+                                <span>تفعيل وإظهار</span>
+                              </button>
+                            </div>
+                          )}
                           <button
                             type="button"
                             onClick={() => handleOpenHistoryDrawer(item)}
@@ -2969,7 +3104,7 @@ export default function InventoryClient({
                           className={`inline-block font-mono font-black text-lg ${isCritical ? 'text-rose-400 font-extrabold' : 'text-white'}`}
                           dir="ltr"
                         >
-                          {toEnglishDigits(item.current_stock)}
+                          {toEnglishDigits(totalStock)}
                         </span>
                         <span className="text-xs text-white/60 ms-1">{t('common.unit')}</span>
                       </td>

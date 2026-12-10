@@ -131,15 +131,33 @@ export default function ControlTowerCharts({
   }, []);
 
   const sortedInventoryOptions = useMemo(() => {
-    return [...inventoryItems].sort((a, b) => compareItemCodes(a.item_code, b.item_code));
+    return inventoryItems
+      .filter((item) => item.is_admin_only !== true)
+      .sort((a, b) => compareItemCodes(a.item_code, b.item_code));
   }, [inventoryItems]);
+
+  const hiddenAdminCodes = useMemo(() => {
+    return new Set(
+      inventoryItems
+        .filter((item) => item.is_admin_only === true)
+        .map((item) => String(item.item_code || '').trim().toUpperCase())
+        .filter(Boolean)
+    );
+  }, [inventoryItems]);
+
+  const activeConsumptionHistory = useMemo(() => {
+    if (hiddenAdminCodes.size === 0) return consumptionHistory;
+    return consumptionHistory.filter(
+      (row) => !hiddenAdminCodes.has(String(row.item_code || '').trim().toUpperCase())
+    );
+  }, [consumptionHistory, hiddenAdminCodes]);
 
   // 1. Daily (7d) or 4-Week Monthly Consumption Dataset
   const { consumptionChartData, chartPointsMap, activeAverage } = useMemo(() => {
     const totalsByDate = new Map<string, number>();
     let latestIso = '';
 
-    for (const row of consumptionHistory) {
+    for (const row of activeConsumptionHistory) {
       const dateStr = String(row.target_date || '').trim().slice(0, 10);
       if (!dateStr) continue;
       if (!latestIso || dateStr > latestIso) {
@@ -233,7 +251,7 @@ export default function ControlTowerCharts({
       chartPointsMap: pointsMap,
       activeAverage: avg,
     };
-  }, [consumptionHistory, period, selectedItemCode]);
+  }, [activeConsumptionHistory, period, selectedItemCode]);
 
   // 2. Stock Health & Readiness Categorization (only items with reorder_level > 0)
   const stockHealth = useMemo(() => {

@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { getServerSession } from 'next-auth/next';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc';
 import timezone from 'dayjs/plugin/timezone';
+import { authOptions } from '@/lib/auth';
+import { isAdminRole } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { supabase } from '@/lib/supabase';
 import { getStandardCodeInfo } from '@/constants/inventoryCodes';
@@ -30,6 +33,11 @@ export interface ManualAdjustmentLogRecord {
 
 export async function GET(request: NextRequest) {
   try {
+    const session = (await getServerSession(authOptions).catch(() => null)) as
+      | { user?: { role?: unknown } }
+      | null;
+    const isAdmin = isAdminRole(String(session?.user?.role || '').trim().toUpperCase());
+
     const { searchParams } = new URL(request.url);
     const startDate = (searchParams.get('start_date') || '').trim();
     const endDate = (searchParams.get('end_date') || '').trim();
@@ -51,7 +59,7 @@ export async function GET(request: NextRequest) {
         .limit(1000),
       db
         .from('inventory_items')
-        .select('item_code, item_name_ar, item_name_en'),
+        .select('item_code, item_name_ar, item_name_en, is_admin_only'),
     ]);
 
     if (logsError) {
@@ -66,17 +74,26 @@ export async function GET(request: NextRequest) {
     }
 
     const itemMap = new Map<string, { nameAr: string; nameEn: string }>();
+    const hiddenAdminCodes = new Set<string>();
     for (const item of invItems || []) {
       const code = String(item.item_code || '').trim().toUpperCase();
-      if (code) {
-        itemMap.set(code, {
-          nameAr: String(item.item_name_ar || code),
-          nameEn: String(item.item_name_en || code),
-        });
+      if (!code) continue;
+      if ((item as { is_admin_only?: boolean }).is_admin_only === true) {
+        hiddenAdminCodes.add(code);
       }
+      itemMap.set(code, {
+        nameAr: String(item.item_name_ar || code),
+        nameEn: String(item.item_name_en || code),
+      });
     }
 
-    const enriched: ManualAdjustmentLogRecord[] = (logsData || []).map((row: Record<string, unknown>) => {
+    const enriched: ManualAdjustmentLogRecord[] = (logsData || [])
+      .filter((row: Record<string, unknown>) => {
+        if (isAdmin) return true;
+        const code = String(row.item_code || '').trim().toUpperCase();
+        return !hiddenAdminCodes.has(code);
+      })
+      .map((row: Record<string, unknown>) => {
       const code = String(row.item_code || '').trim().toUpperCase();
       const dbItem = itemMap.get(code);
       const stdItem = getStandardCodeInfo(code);

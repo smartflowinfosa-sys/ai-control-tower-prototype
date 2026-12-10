@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
 import { logSessionAuditAction } from '@/lib/auditLog';
+import { isAdminRole } from '@/lib/permissions';
 
 const ALLOWED_ROLES = new Set(['ADMIN', 'SUPERADMIN', 'INVENTORY', 'STAFF']);
 
@@ -119,9 +120,10 @@ export async function POST(req: NextRequest) {
     const supabaseAdmin = getSupabaseAdmin();
 
     // 1. Capture pre-count system balances from public.inventory_items BEFORE updating
+    const actorIsAdmin = isAdminRole(actor.role);
     const { data: liveDbItems, error: fetchError } = await supabaseAdmin
       .from('inventory_items')
-      .select('item_code, item_name_ar, main_stock, production_stock, current_stock, units_per_carton');
+      .select('item_code, item_name_ar, main_stock, production_stock, current_stock, units_per_carton, is_admin_only');
 
     if (fetchError) {
       return NextResponse.json(
@@ -143,6 +145,7 @@ export async function POST(req: NextRequest) {
     >();
 
     for (const row of liveDbItems || []) {
+      if (!actorIsAdmin && row.is_admin_only === true) continue;
       const codeUpper = String(row.item_code || '').trim().toUpperCase();
       if (!codeUpper) continue;
       dbMap.set(codeUpper, {
@@ -187,6 +190,7 @@ export async function POST(req: NextRequest) {
       }
 
       const dbItem = dbMap.get(code);
+      if (!dbItem) continue;
       const unitsPerCarton = dbItem?.units_per_carton
         ? dbItem.units_per_carton
         : Math.max(1, Number(rec.units_per_carton) || CARTON_SIZES[code] || 1);

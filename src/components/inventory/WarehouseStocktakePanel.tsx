@@ -40,6 +40,7 @@ interface StocktakeBookItem {
   transfers_out: number | null;
   total_expected_stock: number | null;
   current_stock: number | null;
+  is_admin_only?: boolean;
 }
 
 interface StocktakeHistoryItem {
@@ -179,8 +180,10 @@ function buildStaffOptionsAndDefault(
 
 export default function WarehouseStocktakePanel({
   onToast,
+  onVisibilityChanged,
 }: {
   onToast?: (message: string) => void;
+  onVisibilityChanged?: () => void;
 }) {
   const { data: session } = useSession();
   const [serverIsAdmin, setServerIsAdmin] = useState<boolean | null>(null);
@@ -214,6 +217,7 @@ export default function WarehouseStocktakePanel({
   const [pendingRows, setPendingRows] = useState<PendingStocktakeRow[]>([]);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState<boolean>(false);
   const [isResettingPeriod, setIsResettingPeriod] = useState<boolean>(false);
+  const [activatingCode, setActivatingCode] = useState<string | null>(null);
 
   const loadStocktakeData = useCallback(
     async (customFrom?: string, customTo?: string) => {
@@ -297,6 +301,47 @@ export default function WarehouseStocktakePanel({
       setErrorMsg(err instanceof Error ? err.message : "تعذر تصفير حركة الفترة.");
     } finally {
       setIsResettingPeriod(false);
+    }
+  };
+
+  const handleActivateItem = async (itemCode: string, itemNameAr: string) => {
+    if (!isAdmin) return;
+    const codeUpper = itemCode.trim().toUpperCase();
+    setActivatingCode(codeUpper);
+    setErrorMsg(null);
+    setSuccessBanner(null);
+
+    try {
+      const res = await fetch("/api/inventory/visibility", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_code: codeUpper, is_admin_only: false }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+        message?: string;
+      } | null;
+
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || `HTTP error ${res.status}`);
+      }
+
+      setBookItems((prev) =>
+        prev.map((it) =>
+          it.item_code.toUpperCase() === codeUpper ? { ...it, is_admin_only: false } : it
+        )
+      );
+      const msg =
+        json.message || `تم تفعيل وإظهار الصنف (${itemNameAr}) للفريق ودورة الاستهلاك بنجاح.`;
+      setSuccessBanner(msg);
+      if (onToast) onToast(msg);
+      if (onVisibilityChanged) onVisibilityChanged();
+      await loadStocktakeData();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : "تعذر تفعيل وإظهار الصنف.");
+    } finally {
+      setActivatingCode(null);
     }
   };
 
@@ -643,14 +688,34 @@ export default function WarehouseStocktakePanel({
                                   {item.item_code}
                                 </span>
                                 <div>
-                                  <div className="font-bold text-white leading-snug">
-                                    {item.item_name_ar}
+                                  <div className="flex flex-wrap items-center gap-1.5 font-bold text-white leading-snug">
+                                    <span>{item.item_name_ar}</span>
+                                    {isAdmin && item.is_admin_only === true && (
+                                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 border border-amber-400/35 text-amber-200 whitespace-nowrap">
+                                        قيد التجهيز (مخفي عن الفريق)
+                                      </span>
+                                    )}
                                   </div>
-                                  <div className="text-[11px] text-slate-400 mt-0.5 flex items-center gap-1.5">
-                                    <span>سعة الكرتون:</span>
-                                    <span className="font-mono font-semibold text-slate-200" dir="ltr" style={englishNumericStyle}>
-                                      {fmtNum(item.units_per_carton)}
+                                  <div className="text-[11px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
+                                    <span className="inline-flex items-center gap-1.5">
+                                      <span>سعة الكرتون:</span>
+                                      <span className="font-mono font-semibold text-slate-200" dir="ltr" style={englishNumericStyle}>
+                                        {fmtNum(item.units_per_carton)}
+                                      </span>
                                     </span>
+                                    {isAdmin && item.is_admin_only === true && (
+                                      <button
+                                        type="button"
+                                        disabled={activatingCode === item.item_code}
+                                        onClick={() => void handleActivateItem(item.item_code, item.item_name_ar)}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 transition-all cursor-pointer disabled:opacity-50"
+                                      >
+                                        {activatingCode === item.item_code ? (
+                                          <Loader2 className="w-3 h-3 animate-spin" />
+                                        ) : null}
+                                        <span>تفعيل وإظهار</span>
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
                               </div>
