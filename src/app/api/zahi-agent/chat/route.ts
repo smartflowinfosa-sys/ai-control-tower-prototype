@@ -1,18 +1,72 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { revalidatePath } from 'next/cache';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import {
-  buildRbacLiveContext,
-  canUserExecuteActionType,
-  executePendingActionViaRpc,
   fetchUnifiedConversation,
-  generateZahiAgentResponse,
   getAuthenticatedAgentUser,
   loadZahiAgentSettings,
-  saveAgentMessageRow,
+  runZahiAgentTurn,
 } from '@/lib/zahiAgentServer';
-import { toEnglishDigits } from '@/lib/telegramLinking';
-import type { PendingActionRecord } from '@/lib/zahiAgentTypes';
+import type { AgentImageAttachment } from '@/lib/zahiAgentTypes';
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+]);
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5MB
+const MAX_PDF_BYTES = 10 * 1024 * 1024; // 10MB
+
+function normalizeImageMime(rawMime: string, fileName?: string): string {
+  const m = String(rawMime || '').trim().toLowerCase();
+  if (m === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_IMAGE_MIME_TYPES.has(m)) return m;
+  if (m === 'application/pdf') return 'application/pdf';
+  const ext = String(fileName || '').split('.').pop()?.toLowerCase() || '';
+  if (ext === 'png') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === 'pdf') return 'application/pdf';
+  return m;
+}
+
+function estimateBase64Bytes(base64Input: string): number {
+  const stripped = base64Input.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+  const padding = stripped.endsWith('==') ? 2 : stripped.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((stripped.length * 3) / 4) - padding);
+}
+
+async function uploadBufferBestEffort(
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
+  userId: string,
+  buffer: Buffer,
+  mimeType: string,
+  fileName?: string
+): Promise<string | null> {
+  try {
+    const ext =
+      mimeType === 'application/pdf'
+        ? 'pdf'
+        : mimeType === 'image/png'
+          ? 'png'
+          : mimeType === 'image/webp'
+            ? 'webp'
+            : 'jpg';
+    const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const safeName = fileName ? `${Date.now()}-${Math.random().toString(36).slice(2, 7)}.${ext}` : `${Date.now()}.${ext}`;
+    const objectPath = `zahi-agent/${safeUserId}-${safeName}`;
+    const { data, error } = await supabaseAdmin.storage
+      .from('invoices')
+      .upload(objectPath, buffer, { contentType: mimeType, upsert: true });
+    if (error) return null;
+    const { data: urlData } = supabaseAdmin.storage
+      .from('invoices')
+      .getPublicUrl(data?.path || objectPath);
+    return urlData?.publicUrl || null;
+  } catch {
+    return null;
+  }
+}
 
 export async function GET() {
   try {
@@ -45,159 +99,165 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, error: 'غير مصرح بالدخول' }, { status: 401 });
     }
 
-    const body = await req.json().catch(() => ({}));
-    const rawPrompt = String(body?.prompt || '').trim();
-    const attachment = body?.attachment as
-      | { base64?: string; mimeType?: string; name?: string; url?: string }
-      | undefined
-      | null;
+    const supabaseAdmin = getSupabaseAdmin();
+    const contentTypeHeader = String(req.headers.get('content-type') || '').toLowerCase();
 
-    if (!rawPrompt && !attachment?.base64 && !attachment?.url) {
+    let rawPrompt = '';
+    const images: AgentImageAttachment[] = [];
+    let resolvedAttachmentUrl: string | null = null;
+
+    if (contentTypeHeader.includes('multipart/form-data')) {
+      const formData = await req.formData().catch(() => null);
+      if (!formData) {
+        return NextResponse.json(
+          { success: false, error: 'بيانات النموذج (FormData) غير صالحة' },
+          { status: 400 }
+        );
+      }
+
+      rawPrompt = String(formData.get('prompt') || formData.get('message') || '').trim();
+      const uploadedEntry = formData.get('file') ?? formData.get('image');
+
+      if (uploadedEntry instanceof File && uploadedEntry.size > 0) {
+        const mimeType = normalizeImageMime(uploadedEntry.type, uploadedEntry.name);
+        const isImg = ALLOWED_IMAGE_MIME_TYPES.has(mimeType);
+        const isPdf = mimeType === 'application/pdf';
+
+        if (!isImg && !isPdf) {
+          return NextResponse.json(
+            { success: false, error: 'الصيغ المدعومة فقط: JPEG, PNG, WEBP أو PDF.' },
+            { status: 400 }
+          );
+        }
+        const maxBytes = isPdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
+        if (uploadedEntry.size > maxBytes) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: isPdf
+                ? 'الحد الأقصى لحجم ملف PDF هو 10 ميجابايت.'
+                : 'الحد الأقصى لحجم الصورة المرفقة هو 5 ميجابايت.',
+            },
+            { status: 400 }
+          );
+        }
+
+        const buffer = Buffer.from(await uploadedEntry.arrayBuffer());
+        const base64Data = buffer.toString('base64');
+        const url = await uploadBufferBestEffort(
+          supabaseAdmin,
+          user.id,
+          buffer,
+          mimeType,
+          uploadedEntry.name
+        );
+        if (url) resolvedAttachmentUrl = url;
+
+        images.push({
+          mimeType,
+          base64Data,
+          name: uploadedEntry.name,
+          url: url || undefined,
+        });
+      }
+    } else {
+      const body = await req.json().catch(() => ({}));
+      rawPrompt = String(body?.prompt || body?.message || '').trim();
+
+      const rawList: Array<{
+        base64?: string;
+        base64Data?: string;
+        mimeType?: string;
+        name?: string;
+        url?: string;
+      }> = [];
+
+      if (Array.isArray(body?.images)) {
+        rawList.push(...body.images);
+      }
+      if (body?.attachment && typeof body.attachment === 'object') {
+        rawList.push(body.attachment);
+      }
+      if (body?.image && typeof body.image === 'object') {
+        rawList.push(body.image);
+      } else if (typeof body?.image === 'string' && body.image.trim()) {
+        rawList.push({ base64Data: body.image, mimeType: 'image/jpeg' });
+      }
+
+      for (const item of rawList) {
+        const rawBase64 = String(item?.base64Data || item?.base64 || '').trim();
+        if (item?.url && !resolvedAttachmentUrl) {
+          resolvedAttachmentUrl = String(item.url).trim();
+        }
+        if (!rawBase64) continue;
+
+        const dataUrlMimeMatch = rawBase64.match(/^data:([^;]+);base64,/i);
+        const mimeType = normalizeImageMime(
+          item?.mimeType || dataUrlMimeMatch?.[1] || 'image/jpeg',
+          item?.name
+        );
+        const isImg = ALLOWED_IMAGE_MIME_TYPES.has(mimeType);
+        const isPdf = mimeType === 'application/pdf';
+
+        if (!isImg && !isPdf) {
+          return NextResponse.json(
+            { success: false, error: 'الصيغ المدعومة فقط: JPEG, PNG, WEBP أو PDF.' },
+            { status: 400 }
+          );
+        }
+
+        const byteLen = estimateBase64Bytes(rawBase64);
+        const maxBytes = isPdf ? MAX_PDF_BYTES : MAX_IMAGE_BYTES;
+        if (byteLen > maxBytes) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: isPdf
+                ? 'الحد الأقصى لحجم ملف PDF هو 10 ميجابايت.'
+                : 'الحد الأقصى لحجم الصورة المرفقة هو 5 ميجابايت.',
+            },
+            { status: 400 }
+          );
+        }
+
+        const stripped = rawBase64.replace(/^data:[^;]+;base64,/, '');
+        if (!resolvedAttachmentUrl && !item?.url) {
+          const uploadedUrl = await uploadBufferBestEffort(
+            supabaseAdmin,
+            user.id,
+            Buffer.from(stripped, 'base64'),
+            mimeType,
+            item?.name
+          );
+          if (uploadedUrl) resolvedAttachmentUrl = uploadedUrl;
+        }
+
+        images.push({
+          mimeType,
+          base64Data: stripped,
+          name: item?.name,
+          url: item?.url || resolvedAttachmentUrl || undefined,
+        });
+      }
+    }
+
+    if (!rawPrompt && images.length === 0 && !resolvedAttachmentUrl) {
       return NextResponse.json(
-        { success: false, error: 'يرجى كتابة رسالة أو إرفاق ملف' },
+        { success: false, error: 'يرجى كتابة رسالة أو إرفاق صورة/ملف' },
         { status: 400 }
       );
     }
 
-    const supabaseAdmin = getSupabaseAdmin();
-    const userDisplayText =
-      rawPrompt || (attachment?.name ? `مرفق للتحليل: ${attachment.name}` : 'مرفق للتحليل');
-
-    // 1. Save user's message to unified zahi_agent_messages (channel = 'web')
-    await saveAgentMessageRow(supabaseAdmin, {
-      userId: user.id,
-      chatId: user.telegramChatId,
-      sender: 'user',
-      channel: 'web',
-      content: userDisplayText,
-      attachmentUrl: attachment?.url || null,
-      actionStatus: 'none',
-    });
-
-    // 2. Load RBAC live Supabase context, settings, and recent unified conversation
-    const [liveContext, settings, recentMessages] = await Promise.all([
-      buildRbacLiveContext(supabaseAdmin, user),
-      loadZahiAgentSettings(supabaseAdmin),
-      fetchUnifiedConversation(supabaseAdmin, user, 16),
-    ]);
-
-    // 3. Generate Saudi operational Arabic response (Gemini 2.5 Flash primary + resilient live fallbacks)
-    const llmResult = await generateZahiAgentResponse({
-      prompt: rawPrompt,
+    const result = await runZahiAgentTurn({
+      supabaseAdmin,
       user,
-      liveContext,
-      settings,
-      recentMessages,
-      attachment:
-        attachment?.base64 && attachment?.mimeType
-          ? {
-              base64: attachment.base64,
-              mimeType: attachment.mimeType,
-              name: attachment.name,
-            }
-          : null,
-    });
-
-    let finalReply = toEnglishDigits(llmResult.reply);
-    let pendingActionId: string | null = null;
-    let actionStatus: string = 'none';
-    let createdActionRecord: PendingActionRecord | null = null;
-
-    // 4. Handle proposed operational action according to autonomy_level & RBAC
-    if (llmResult.proposed_action) {
-      const proposed = llmResult.proposed_action;
-
-      if (!canUserExecuteActionType(user, proposed.action_type)) {
-        finalReply =
-          'حياك الله، بس صلاحيات حسابك الحالية ما تسمح بتنفيذ هذا الإجراء. إذا تبي نرفعه للمدير خبرني.';
-      } else {
-        const estAmount = Number(proposed.estimated_amount_sar || 0);
-        const estQty = Number(proposed.quantity || 0);
-
-        const withinSemiAutoThreshold =
-          estAmount <= settings.auto_approve_max_amount &&
-          estQty <= settings.auto_approve_max_qty;
-
-        const shouldAutoExecute =
-          settings.autonomy_level === 'full_auto' ||
-          (settings.autonomy_level === 'semi_auto' && withinSemiAutoThreshold);
-
-        const enrichedPayload: Record<string, unknown> = {
-          ...(proposed.payload || {}),
-          summary_ar: proposed.summary_ar || proposed.payload?.summary_ar,
-          estimated_amount_sar: estAmount,
-          quantity: estQty,
-          source_channel: 'web',
-        };
-
-        const { data: pendingRow, error: insertActErr } = await supabaseAdmin
-          .from('telegram_pending_actions')
-          .insert({
-            chat_id: user.telegramChatId ?? 0,
-            executor_name: user.displayName,
-            executor_role: user.role,
-            action_type: proposed.action_type,
-            payload: enrichedPayload,
-            status: 'pending',
-          })
-          .select('*')
-          .single();
-
-        if (insertActErr || !pendingRow) {
-          finalReply += `\n\n⚠️ تعذر تسجيل العملية المعلقة: ${insertActErr?.message || 'خطأ غير متوقع'}`;
-        } else {
-          createdActionRecord = pendingRow as PendingActionRecord;
-          pendingActionId = createdActionRecord.id;
-
-          if (shouldAutoExecute) {
-            const execRes = await executePendingActionViaRpc(
-              supabaseAdmin,
-              createdActionRecord,
-              user
-            );
-            actionStatus = execRes.status;
-            createdActionRecord = { ...createdActionRecord, status: execRes.status };
-            finalReply = execRes.success
-              ? toEnglishDigits(
-                  `${finalReply}\n\n⚡ **تم التنفيذ التلقائي (${settings.autonomy_level === 'full_auto' ? 'مستقل بالكامل' : 'ضمن الحد التلقائي'})**: ${execRes.message}`
-                )
-              : toEnglishDigits(`${finalReply}\n\n⚠️ ${execRes.message}`);
-
-            revalidatePath('/');
-            revalidatePath('/inventory');
-            revalidatePath('/suppliers');
-          } else {
-            actionStatus = 'pending';
-            finalReply = toEnglishDigits(
-              `${finalReply}\n\n⏳ العملية جاهزة بانتظار اعتمادك المباشر (متزامنة مع تيليجرام).`
-            );
-          }
-        }
-      }
-    }
-
-    // 5. Save AI response to unified zahi_agent_messages (channel = 'web')
-    const savedAgentMsg = await saveAgentMessageRow(supabaseAdmin, {
-      userId: user.id,
-      chatId: user.telegramChatId,
-      sender: 'agent',
+      prompt: rawPrompt,
       channel: 'web',
-      content: finalReply,
-      pendingActionId,
-      actionStatus,
+      images,
+      attachmentUrl: resolvedAttachmentUrl,
     });
 
-    const refreshedMessages = await fetchUnifiedConversation(supabaseAdmin, user, 60);
-
-    return NextResponse.json({
-      success: true,
-      provider: llmResult.provider,
-      reply: finalReply,
-      message: savedAgentMsg,
-      pendingAction: createdActionRecord,
-      messages: refreshedMessages,
-      settings,
-    });
+    return NextResponse.json(result);
   } catch (err: unknown) {
     console.error('[POST /api/zahi-agent/chat] Error:', err);
     return NextResponse.json(

@@ -2,6 +2,13 @@ import { toEnglishDigits } from '@/lib/telegramLinking';
 
 export type AutonomyLevel = 'copilot' | 'semi_auto' | 'full_auto';
 
+export interface AgentImageAttachment {
+  mimeType: string;
+  base64Data: string;
+  name?: string;
+  url?: string;
+}
+
 export interface ZahiAgentSettingsRecord {
   id: number;
   autonomy_level: AutonomyLevel;
@@ -48,11 +55,19 @@ export function formatEnglishDateTimeCompact(iso: string | null | undefined): st
   if (!iso) return '';
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
-  const d = new Date(ts);
-  const dd = String(d.getDate()).padStart(2, '0');
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Riyadh',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(new Date(ts));
+  const get = (t: string) => toEnglishDigits(parts.find((p) => p.type === t)?.value || '');
+  const dd = get('day').padStart(2, '0');
+  const mm = get('month').padStart(2, '0');
+  const hh = get('hour').padStart(2, '0');
+  const min = get('minute').padStart(2, '0');
   return `${dd}/${mm} ${hh}:${min}`;
 }
 
@@ -69,9 +84,21 @@ export function describePendingAction(action: PendingActionRecord | null | undef
   const supplier = String(payload.supplier_name || '').trim();
   const poNum = String(payload.po_number || '').trim();
 
+  if (actionType.includes('transfer')) {
+    const cartonsStr = payload.quantity_cartons ?? qty;
+    return `نقل مخزون داخلي${itemCode ? ` (${itemCode})` : ''}${cartonsStr ? ` — ${toEnglishDigits(String(cartonsStr))} كرتون` : ''}`;
+  }
   if (actionType.includes('adjust') || actionType.includes('stock')) {
     const qtyStr = qty !== undefined ? toEnglishDigits(String(qty)) : '';
     return `تعديل مخزون${itemCode ? ` (${itemCode})` : ''}${qtyStr ? ` بمقدار ${qtyStr}` : ''}`;
+  }
+  if (actionType.includes('task')) {
+    const assignee = String(payload.assigned_to_name || payload.assigned_to_username || '').trim();
+    const title = String(payload.title || '').trim();
+    return `إسناد مهمة${title ? `: ${title}` : ''}${assignee ? ` إلى ${assignee}` : ''}`;
+  }
+  if (actionType.includes('visibility') || actionType.includes('admin_only')) {
+    return `تغيير حالة ظهور الصنف${itemCode ? ` (${itemCode})` : ''}`;
   }
   if (actionType.includes('po') || actionType.includes('purchase') || actionType.includes('order')) {
     const qtyStr = qty !== undefined ? toEnglishDigits(String(qty)) : '';

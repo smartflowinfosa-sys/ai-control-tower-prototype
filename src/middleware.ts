@@ -40,6 +40,6 @@ export const config = {
      * - /manifest.json and /favicon.ico
      * - static files (.svg, .png, .jpg, .ico, .webmanifest, etc.)
      */
-    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|_next/static|_next/image|favicon\\.ico|manifest\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)",
+    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|api/zahi-agent/telegram|_next/static|_next/image|favicon\\.ico|manifest\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)",
   ],
 };

@@ -162,21 +162,40 @@ export default function AIAssistantWidget() {
     };
   }, []);
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const processAttachedFile = useCallback((file: File) => {
+    const allowedImages = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp']);
+    const mimeLower = String(file.type || '').toLowerCase();
+    const extLower = file.name.split('.').pop()?.toLowerCase() || '';
+    const isPdf = mimeLower === 'application/pdf' || extLower === 'pdf';
+    const isAllowedImage =
+      allowedImages.has(mimeLower) || ['jpg', 'jpeg', 'png', 'webp'].includes(extLower);
 
-    const isImage = file.type.startsWith('image/');
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!isImage && !isPdf) {
-      alert('يرجى إرفاق صورة (PNG, JPG, WEBP) أو ملف PDF فقط.');
+    if (!isAllowedImage && !isPdf) {
+      alert('يرجى إرفاق صورة (JPEG, PNG, WEBP) أو ملف PDF فقط.');
       return;
     }
 
-    if (file.size > 10 * 1024 * 1024) {
-      alert('الحد الأقصى لحجم الملف هو 10 ميجابايت.');
+    const maxBytes = isPdf ? 10 * 1024 * 1024 : 5 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      alert(
+        isPdf
+          ? 'الحد الأقصى لحجم ملف PDF هو 10 ميجابايت.'
+          : 'الحد الأقصى لحجم الصورة المرفقة هو 5 ميجابايت.'
+      );
       return;
     }
+
+    const resolvedMime = isPdf
+      ? 'application/pdf'
+      : mimeLower === 'image/jpg'
+        ? 'image/jpeg'
+        : allowedImages.has(mimeLower)
+          ? mimeLower
+          : extLower === 'png'
+            ? 'image/png'
+            : extLower === 'webp'
+              ? 'image/webp'
+              : 'image/jpeg';
 
     const reader = new FileReader();
     reader.onload = () => {
@@ -184,14 +203,36 @@ export default function AIAssistantWidget() {
       setAttachedFile({
         file,
         base64: result,
-        mimeType: isPdf ? 'application/pdf' : file.type || 'image/jpeg',
-        name: file.name,
+        mimeType: resolvedMime,
+        name: file.name || `screenshot-${Date.now()}.png`,
         isPdf,
         previewUrl: result,
       });
     };
     reader.readAsDataURL(file);
+  }, []);
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    processAttachedFile(file);
     e.target.value = '';
+  };
+
+  const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const pastedFile = item.getAsFile();
+        if (pastedFile) {
+          e.preventDefault();
+          processAttachedFile(pastedFile);
+          break;
+        }
+      }
+    }
   };
 
   const removeAttachedFile = () => {
@@ -430,7 +471,7 @@ export default function AIAssistantWidget() {
       <input
         type="file"
         ref={fileInputRef}
-        accept="image/*,application/pdf,.pdf"
+        accept="image/jpeg,image/png,image/webp,application/pdf,.pdf"
         onChange={handleFileSelect}
         className="hidden"
       />
@@ -715,11 +756,12 @@ export default function AIAssistantWidget() {
             placeholder={
               isListening
                 ? 'جاري الاستماع الآن، تحدث...'
-                : 'اكتب طلبك أو ارفق فاتورة / PDF...'
+                : 'اكتب طلبك أو الصق/ارفق صورة فاتورة أو PDF...'
             }
             className="flex-1 border border-white/20 bg-white/5 rounded-xl px-3.5 py-2 text-xs sm:text-sm focus:outline-none focus:border-teal-400/50 focus:bg-white/10 transition-all text-white placeholder:text-white/50 font-medium"
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
+            onPaste={handleInputPaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 void handleSend();

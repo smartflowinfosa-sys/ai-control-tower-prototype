@@ -1,0 +1,656 @@
+import { NextResponse } from 'next/server';
+import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import type { AgentImageAttachment } from '@/lib/zahiAgentTypes';
+import {
+  isTelegramCodeActive,
+  toEnglishDigits,
+} from '@/lib/telegramLinking';
+import {
+  getAgentUserByTelegramChatId,
+  handlePendingActionDecision,
+  runZahiAgentTurn,
+} from '@/lib/zahiAgentServer';
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const TELEGRAM_MESSAGE_LIMIT = 4000;
+
+interface TelegramPhotoSize {
+  file_id: string;
+  file_unique_id?: string;
+  width?: number;
+  height?: number;
+  file_size?: number;
+}
+
+interface TelegramDocument {
+  file_id: string;
+  file_name?: string;
+  mime_type?: string;
+  file_size?: number;
+}
+
+interface TelegramUser {
+  id: number;
+  username?: string;
+  first_name?: string;
+  last_name?: string;
+}
+
+interface TelegramChat {
+  id: number;
+  type?: string;
+}
+
+interface TelegramMessage {
+  message_id: number;
+  from?: TelegramUser;
+  chat: TelegramChat;
+  text?: string;
+  caption?: string;
+  photo?: TelegramPhotoSize[];
+  document?: TelegramDocument;
+}
+
+interface TelegramCallbackQuery {
+  id: string;
+  from: TelegramUser;
+  data?: string;
+  message?: TelegramMessage;
+}
+
+interface TelegramUpdate {
+  update_id?: number;
+  message?: TelegramMessage;
+  edited_message?: TelegramMessage;
+  callback_query?: TelegramCallbackQuery;
+}
+
+interface TelegramInlineKeyboardButton {
+  text: string;
+  callback_data: string;
+}
+
+function getTelegramBotToken(): string {
+  return String(process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+function isWebhookAuthorized(req: Request): boolean {
+  const secret = String(process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  if (!secret) return true;
+  const headerToken = req.headers.get('x-telegram-bot-api-secret-token')?.trim() || '';
+  return headerToken === secret;
+}
+
+function normalizeImageMimeType(rawMime?: string | null, filePath?: string | null): string | null {
+  const lowerMime = String(rawMime || '').trim().toLowerCase();
+  if (lowerMime === 'image/jpg') return 'image/jpeg';
+  if (ALLOWED_IMAGE_MIME_TYPES.has(lowerMime)) return lowerMime;
+
+  const lowerPath = String(filePath || '').trim().toLowerCase();
+  if (lowerPath.endsWith('.png')) return 'image/png';
+  if (lowerPath.endsWith('.webp')) return 'image/webp';
+  if (lowerPath.endsWith('.jpg') || lowerPath.endsWith('.jpeg')) return 'image/jpeg';
+  return null;
+}
+
+function splitTelegramText(text: string): string[] {
+  const normalized = toEnglishDigits(String(text || '').trim()) || 'تمت المعالجة.';
+  if (normalized.length <= TELEGRAM_MESSAGE_LIMIT) {
+    return [normalized];
+  }
+
+  const chunks: string[] = [];
+  let remaining = normalized;
+  while (remaining.length > TELEGRAM_MESSAGE_LIMIT) {
+    let sliceIndex = remaining.lastIndexOf('\n', TELEGRAM_MESSAGE_LIMIT);
+    if (sliceIndex < TELEGRAM_MESSAGE_LIMIT * 0.5) {
+      sliceIndex = remaining.lastIndexOf(' ', TELEGRAM_MESSAGE_LIMIT);
+    }
+    if (sliceIndex <= 0) {
+      sliceIndex = TELEGRAM_MESSAGE_LIMIT;
+    }
+    chunks.push(remaining.slice(0, sliceIndex).trim());
+    remaining = remaining.slice(sliceIndex).trim();
+  }
+  if (remaining) {
+    chunks.push(remaining);
+  }
+  return chunks;
+}
+
+async function callTelegramApi(
+  botToken: string,
+  method: string,
+  payload: Record<string, unknown>
+): Promise<{ ok: boolean; result?: unknown; description?: string }> {
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({ ok: false }));
+    return data as { ok: boolean; result?: unknown; description?: string };
+  } catch (err) {
+    console.error(`[telegram/${method}] request error:`, err);
+    return { ok: false };
+  }
+}
+
+async function sendTelegramChatAction(botToken: string, chatId: number, action: 'typing') {
+  await callTelegramApi(botToken, 'sendChatAction', {
+    chat_id: chatId,
+    action,
+  });
+}
+
+async function sendTelegramMessage(
+  botToken: string,
+  chatId: number,
+  text: string,
+  inlineKeyboard?: TelegramInlineKeyboardButton[][]
+) {
+  const chunks = splitTelegramText(text);
+  for (let i = 0; i < chunks.length; i += 1) {
+    const isLast = i === chunks.length - 1;
+    const payload: Record<string, unknown> = {
+      chat_id: chatId,
+      text: chunks[i],
+    };
+    if (isLast && inlineKeyboard && inlineKeyboard.length > 0) {
+      payload.reply_markup = { inline_keyboard: inlineKeyboard };
+    }
+    await callTelegramApi(botToken, 'sendMessage', payload);
+  }
+}
+
+async function downloadTelegramImageAttachment(params: {
+  botToken: string;
+  fileId: string;
+  declaredMimeType?: string | null;
+  declaredFileSize?: number;
+  fallbackFileName?: string;
+}): Promise<{ attachment?: AgentImageAttachment; buffer?: Buffer; error?: string }> {
+  const { botToken, fileId, declaredMimeType, declaredFileSize, fallbackFileName } = params;
+
+  if (typeof declaredFileSize === 'number' && declaredFileSize > MAX_IMAGE_BYTES) {
+    return { error: 'حجم الصورة يتجاوز الحد الأقصى المسموح (5MB).' };
+  }
+
+  const fileMeta = await callTelegramApi(botToken, 'getFile', { file_id: fileId });
+  const filePath =
+    fileMeta.ok && fileMeta.result && typeof fileMeta.result === 'object'
+      ? String((fileMeta.result as { file_path?: unknown }).file_path || '').trim()
+      : '';
+
+  if (!filePath) {
+    return { error: 'تعذر جلب ملف الصورة من تيليجرام. يرجى إعادة إرسال الصورة.' };
+  }
+
+  const mimeType =
+    normalizeImageMimeType(declaredMimeType, filePath) ||
+    (declaredMimeType ? null : 'image/jpeg');
+
+  if (!mimeType || !ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
+    return { error: 'صيغة الملف غير مدعومة. يرجى إرسال صورة بصيغة JPG أو PNG أو WEBP (بحد أقصى 5MB).' };
+  }
+
+  const fileRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
+  if (!fileRes.ok) {
+    return { error: 'تعذر تحميل الصورة من خوادم تيليجرام.' };
+  }
+
+  const arrayBuffer = await fileRes.arrayBuffer();
+  const buffer = Buffer.from(arrayBuffer);
+  if (buffer.byteLength === 0) {
+    return { error: 'ملف الصورة المرفق فارغ.' };
+  }
+  if (buffer.byteLength > MAX_IMAGE_BYTES) {
+    return { error: 'حجم الصورة يتجاوز الحد الأقصى المسموح (5MB).' };
+  }
+
+  const baseName = fallbackFileName || filePath.split('/').pop() || `telegram-${Date.now()}.jpg`;
+  return {
+    buffer,
+    attachment: {
+      mimeType,
+      base64Data: buffer.toString('base64'),
+      name: baseName,
+    },
+  };
+}
+
+async function uploadTelegramImageBestEffort(
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
+  buffer: Buffer,
+  attachment: AgentImageAttachment
+): Promise<string | null> {
+  try {
+    const ext =
+      attachment.mimeType === 'image/png'
+        ? 'png'
+        : attachment.mimeType === 'image/webp'
+        ? 'webp'
+        : 'jpg';
+    const rawName = String(attachment.name || `telegram.${ext}`)
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(0, 60);
+    const storagePath = `telegram-uploads/${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}-${rawName}`;
+
+    const { error: uploadError } = await supabaseAdmin.storage
+      .from('invoices')
+      .upload(storagePath, buffer, {
+        contentType: attachment.mimeType,
+        upsert: false,
+      });
+
+    if (uploadError) {
+      return null;
+    }
+
+    const { data: publicUrlData } = supabaseAdmin.storage
+      .from('invoices')
+      .getPublicUrl(storagePath);
+
+    return publicUrlData?.publicUrl || null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleLinkCommand(params: {
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
+  botToken: string;
+  chatId: number;
+  telegramUsername?: string;
+  code: string;
+}) {
+  const { supabaseAdmin, botToken, chatId, telegramUsername, code } = params;
+  const cleanCode = toEnglishDigits(code).trim();
+
+  if (!/^\d{6}$/.test(cleanCode)) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'صيغة كود الربط غير صحيحة. أرسل الأمر بهذا الشكل: /link 123456'
+    );
+    return;
+  }
+
+  const { data: users, error } = await supabaseAdmin
+    .from('app_users')
+    .select('id, username, name_ar, role, permissions, telegram_link_code, telegram_link_expires_at')
+    .eq('telegram_link_code', cleanCode)
+    .limit(2);
+
+  if (error || !users || users.length === 0) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'كود الربط غير صحيح أو منتهي الصلاحية. يرجى توليد كود جديد من لوحة تحكم زاهي (الملف الشخصي -> ربط Zahi agent).'
+    );
+    return;
+  }
+
+  const matchedUser = users[0] as {
+    id: string;
+    username: string;
+    name_ar?: string | null;
+    role?: string | null;
+    permissions?: string[] | null;
+    telegram_link_code?: string | null;
+    telegram_link_expires_at?: string | null;
+  };
+
+  if (!isTelegramCodeActive(matchedUser.telegram_link_code, matchedUser.telegram_link_expires_at)) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'انتهت صلاحية كود الربط (مدته 15 دقيقة). يرجى توليد كود جديد من لوحة تحكم زاهي.'
+    );
+    return;
+  }
+
+  const roleUpper = String(matchedUser.role || '').trim().toUpperCase();
+  const perms = Array.isArray(matchedUser.permissions) ? matchedUser.permissions : [];
+  const hasBotAccess =
+    roleUpper === 'ADMIN' || roleUpper === 'SUPERADMIN' || perms.includes('telegram_bot');
+
+  if (!hasBotAccess) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'عذراً، هذا الحساب لا يملك صلاحية Zahi agent حالياً. اطلب من الإدارة تفعيل صلاحية Zahi agent لك من شاشة المستخدمين.'
+    );
+    return;
+  }
+
+  // Detach any other account currently pointing to this chat_id so 1 chat = 1 employee
+  await supabaseAdmin
+    .from('app_users')
+    .update({
+      telegram_chat_id: null,
+      telegram_username: null,
+    })
+    .eq('telegram_chat_id', String(chatId))
+    .neq('id', matchedUser.id);
+
+  const { error: updateErr } = await supabaseAdmin
+    .from('app_users')
+    .update({
+      telegram_chat_id: String(chatId),
+      telegram_username: telegramUsername ? telegramUsername.replace(/^@+/, '').trim() : null,
+      telegram_link_code: null,
+      telegram_link_expires_at: null,
+    })
+    .eq('id', matchedUser.id);
+
+  if (updateErr) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'حصل خطأ أثناء حفظ الربط في النظام. حاول مرة ثانية لو سمحت.'
+    );
+    return;
+  }
+
+  const displayName = String(matchedUser.name_ar || matchedUser.username).trim();
+  await sendTelegramMessage(
+    botToken,
+    chatId,
+    `حياك الله يا ${displayName} 👋\nتم ربط حسابك في تيليجرام بنجاح مع Zahi agent، ومحادثاتك هنا متزامنة مباشرة مع الشات داخل لوحة التحكم.\nتقدر الآن تسأل عن المخزون والموردين والاستهلاك أو ترفع صور الفواتير وإيصالات التحويل مباشرة.`
+  );
+}
+
+async function handleCallbackQuery(params: {
+  supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
+  botToken: string;
+  callbackQuery: TelegramCallbackQuery;
+}) {
+  const { supabaseAdmin, botToken, callbackQuery } = params;
+  const chatId = callbackQuery.message?.chat?.id ?? callbackQuery.from?.id;
+
+  await callTelegramApi(botToken, 'answerCallbackQuery', {
+    callback_query_id: callbackQuery.id,
+    text: 'جاري المعالجة...',
+  });
+
+  if (!chatId) return;
+
+  const user = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+  if (!user || (!user.isAdmin && !user.permissions.includes('telegram_bot'))) {
+    await sendTelegramMessage(
+      botToken,
+      chatId,
+      'حسابك غير مربوط أو لا يملك صلاحية Zahi agent.'
+    );
+    return;
+  }
+
+  const rawData = String(callbackQuery.data || '').trim();
+  const sepIdx = rawData.indexOf(':');
+  if (sepIdx <= 0) {
+    await sendTelegramMessage(botToken, chatId, 'بيانات الزر غير صالحة.');
+    return;
+  }
+
+  const decisionRaw = rawData.slice(0, sepIdx).trim().toLowerCase();
+  const actionId = rawData.slice(sepIdx + 1).trim();
+  if ((decisionRaw !== 'approve' && decisionRaw !== 'cancel') || !actionId) {
+    await sendTelegramMessage(botToken, chatId, 'معرّف الإجراء غير صالح.');
+    return;
+  }
+
+  const outcome = await handlePendingActionDecision({
+    supabaseAdmin,
+    actionId,
+    decision: decisionRaw,
+    executor: user,
+    channel: 'telegram',
+  });
+
+  if (callbackQuery.message?.message_id) {
+    await callTelegramApi(botToken, 'editMessageReplyMarkup', {
+      chat_id: chatId,
+      message_id: callbackQuery.message.message_id,
+      reply_markup: { inline_keyboard: [] },
+    });
+  }
+
+  await sendTelegramMessage(botToken, chatId, outcome.message);
+}
+
+export async function GET() {
+  return NextResponse.json({
+    ok: true,
+    service: 'zahi-agent-telegram-webhook',
+    configured: Boolean(getTelegramBotToken()),
+  });
+}
+
+export async function POST(req: Request) {
+  if (!isWebhookAuthorized(req)) {
+    return NextResponse.json({ ok: false, error: 'Unauthorized webhook secret' }, { status: 401 });
+  }
+
+  const botToken = getTelegramBotToken();
+  if (!botToken) {
+    return NextResponse.json(
+      { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured' },
+      { status: 503 }
+    );
+  }
+
+  const update = (await req.json().catch(() => null)) as TelegramUpdate | null;
+  if (!update || typeof update !== 'object') {
+    return NextResponse.json({ ok: true, ignored: true });
+  }
+
+  const supabaseAdmin = getSupabaseAdmin();
+
+  try {
+    if (update.callback_query) {
+      await handleCallbackQuery({
+        supabaseAdmin,
+        botToken,
+        callbackQuery: update.callback_query,
+      });
+      return NextResponse.json({ ok: true });
+    }
+
+    const message = update.message || update.edited_message;
+    if (!message || !message.chat?.id) {
+      return NextResponse.json({ ok: true, ignored: true });
+    }
+
+    const chatId = message.chat.id;
+    const rawText = String(message.text || '').trim();
+    const rawCaption = String(message.caption || '').trim();
+    const normalizedCommandText = toEnglishDigits(rawText).trim();
+
+    // Handle /link <6-digit-code> or /start <6-digit-code>
+    const linkMatch = normalizedCommandText.match(/^\/(?:link|start)\s+(\d{6})$/i);
+    if (linkMatch) {
+      await handleLinkCommand({
+        supabaseAdmin,
+        botToken,
+        chatId,
+        telegramUsername: message.from?.username,
+        code: linkMatch[1],
+      });
+      return NextResponse.json({ ok: true });
+    }
+
+    // Handle bare /start or /link help
+    if (/^\/start$/i.test(normalizedCommandText)) {
+      const existingUser = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+      if (
+        existingUser &&
+        (existingUser.isAdmin || existingUser.permissions.includes('telegram_bot'))
+      ) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          `أهلاً بك يا ${existingUser.displayName} 👋\nحسابك مربوط حالياً بـ Zahi agent.\nتفضل بسؤالك أو ارفع صورة فاتورة أو إيصال تحويل مباشرة.`
+        );
+      } else {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          'مرحباً بك في Zahi agent 👋\nلربط حسابك بالنظام:\n1. افتح لوحة تحكم زاهي -> الملف الشخصي -> ربط Zahi agent (تيليجرام).\n2. اضغط "توليد كود ربط سريع".\n3. أرسل هنا الأمر: /link متبوعاً بالكود المكون من 6 أرقام.'
+        );
+      }
+      return NextResponse.json({ ok: true });
+    }
+
+    if (/^\/link$/i.test(normalizedCommandText)) {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        'يرجى كتابة الكود بعد الأمر بهذا الشكل:\n/link 123456'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    const user = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+    if (!user) {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        'حساب تيليجرام هذا غير مربوط بأي موظف في زاهي.\nافتح ملفك الشخصي في لوحة تحكم زاهي، ولّد كود ربط سريع من قسم "ربط Zahi agent (تيليجرام)"، ثم أرسل هنا:\n/link الكود'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    if (!user.isAdmin && !user.permissions.includes('telegram_bot')) {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        'عذراً، لا تملك صلاحية استخدام Zahi agent حالياً. تواصل مع إدارة النظام لتفعيل صلاحية Zahi agent.'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    const images: AgentImageAttachment[] = [];
+    let attachmentUrl: string | null = null;
+
+    if (Array.isArray(message.photo) && message.photo.length > 0) {
+      const bestPhoto = message.photo[message.photo.length - 1];
+      const downloaded = await downloadTelegramImageAttachment({
+        botToken,
+        fileId: bestPhoto.file_id,
+        declaredFileSize: bestPhoto.file_size,
+      });
+      if (downloaded.error || !downloaded.attachment || !downloaded.buffer) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          downloaded.error || 'تعذر قراءة الصورة المرفقة.'
+        );
+        return NextResponse.json({ ok: true });
+      }
+      attachmentUrl = await uploadTelegramImageBestEffort(
+        supabaseAdmin,
+        downloaded.buffer,
+        downloaded.attachment
+      );
+      if (attachmentUrl) {
+        downloaded.attachment.url = attachmentUrl;
+      }
+      images.push(downloaded.attachment);
+    } else if (message.document) {
+      const docMime = String(message.document.mime_type || '').trim().toLowerCase();
+      if (!docMime.startsWith('image/')) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          'يدعم البوت حالياً قراءة الصور واللقطات (JPG / PNG / WEBP) بحد أقصى 5MB. يرجى إرسال صورة الفاتورة أو الإيصال.'
+        );
+        return NextResponse.json({ ok: true });
+      }
+
+      const downloaded = await downloadTelegramImageAttachment({
+        botToken,
+        fileId: message.document.file_id,
+        declaredMimeType: docMime,
+        declaredFileSize: message.document.file_size,
+        fallbackFileName: message.document.file_name,
+      });
+      if (downloaded.error || !downloaded.attachment || !downloaded.buffer) {
+        await sendTelegramMessage(
+          botToken,
+          chatId,
+          downloaded.error || 'تعذر قراءة ملف الصورة المرفق.'
+        );
+        return NextResponse.json({ ok: true });
+      }
+      attachmentUrl = await uploadTelegramImageBestEffort(
+        supabaseAdmin,
+        downloaded.buffer,
+        downloaded.attachment
+      );
+      if (attachmentUrl) {
+        downloaded.attachment.url = attachmentUrl;
+      }
+      images.push(downloaded.attachment);
+    }
+
+    const effectivePrompt =
+      rawText ||
+      rawCaption ||
+      (images.length > 0 ? 'اقرأ البيانات الموجودة في هذه الصورة بالتفصيل' : '');
+
+    if (!effectivePrompt && images.length === 0) {
+      await sendTelegramMessage(
+        botToken,
+        chatId,
+        'أرسل سؤالك نصياً أو ارفع صورة فاتورة/إيصال وسأساعدك فوراً.'
+      );
+      return NextResponse.json({ ok: true });
+    }
+
+    await sendTelegramChatAction(botToken, chatId, 'typing');
+
+    const turnResult = await runZahiAgentTurn({
+      supabaseAdmin,
+      user,
+      prompt: effectivePrompt,
+      channel: 'telegram',
+      images,
+      attachment:
+        images[0]
+          ? {
+              base64: images[0].base64Data,
+              mimeType: images[0].mimeType,
+              name: images[0].name,
+              url: attachmentUrl || undefined,
+            }
+          : null,
+      attachmentUrl,
+    });
+
+    const inlineKeyboard: TelegramInlineKeyboardButton[][] | undefined = turnResult.pendingAction
+      ? [
+          [
+            {
+              text: '✅ اعتماد وتنفيذ',
+              callback_data: `approve:${turnResult.pendingAction.id}`,
+            },
+            {
+              text: '❌ إلغاء',
+              callback_data: `cancel:${turnResult.pendingAction.id}`,
+            },
+          ],
+        ]
+      : undefined;
+
+    await sendTelegramMessage(botToken, chatId, turnResult.reply, inlineKeyboard);
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    console.error('[api/zahi-agent/telegram] webhook error:', err);
+    return NextResponse.json({ ok: true });
+  }
+}
