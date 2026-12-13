@@ -84,6 +84,14 @@ export function describePendingAction(action: PendingActionRecord | null | undef
   const supplier = String(payload.supplier_name || '').trim();
   const poNum = String(payload.po_number || '').trim();
 
+  if (actionType.includes('create_user') || actionType.includes('add_user') || actionType === 'user_create') {
+    const uname = String(payload.username || '').trim();
+    const displayName = String(payload.name_ar || uname).trim();
+    const userRole = String(payload.role || 'STAFF').trim();
+    return toEnglishDigits(
+      `إنشاء مستخدم جديد${displayName ? `: ${displayName}` : ''}${uname ? ` (@${uname})` : ''} — الدور: ${userRole}`
+    );
+  }
   if (actionType.includes('transfer')) {
     const cartonsStr = payload.quantity_cartons ?? qty;
     return `نقل مخزون داخلي${itemCode ? ` (${itemCode})` : ''}${cartonsStr ? ` — ${toEnglishDigits(String(cartonsStr))} كرتون` : ''}`;
@@ -137,5 +145,22 @@ export function getActionStatusBadgeMeta(status: string | null | undefined): {
   return {
     label: 'بانتظار الاعتماد',
     classes: 'bg-amber-500/15 border-amber-400/35 text-amber-200',
+  };
+}
+
+export function sanitizePendingActionForClient(
+  action: PendingActionRecord | null | undefined
+): PendingActionRecord | null {
+  if (!action) return null;
+  if (!action.payload || typeof action.payload !== 'object') return action;
+  if (!('password' in action.payload) && !('password_hash' in action.payload)) {
+    return action;
+  }
+  const safePayload = { ...action.payload };
+  delete safePayload.password;
+  delete safePayload.password_hash;
+  return {
+    ...action,
+    payload: safePayload,
   };
 }

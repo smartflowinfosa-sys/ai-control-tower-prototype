@@ -1,14 +1,23 @@
 import OpenAI from 'openai';
+import bcrypt from 'bcryptjs';
 import { getServerSession } from 'next-auth/next';
 import { revalidatePath } from 'next/cache';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
-import { isAdminRole, normalizePermissions, type ModulePermissionKey } from '@/lib/permissions';
+import {
+  ALL_MODULE_PERMISSION_KEYS,
+  isAdminRole,
+  normalizePermissions,
+  toLegacyAllowedSections,
+  type ModulePermissionKey,
+} from '@/lib/permissions';
+import { logSystemAction } from '@/lib/auditLog';
 import { isMissingColumnSupabaseError, toEnglishDigits } from '@/lib/telegramLinking';
 import { OFFICE_360_DEPARTMENTS, resolveUserDepartment } from '@/lib/office360';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
 import {
   normalizeAutonomyLevel,
+  sanitizePendingActionForClient,
   type AgentImageAttachment,
   type PendingActionRecord,
   type UnifiedAgentMessage,
@@ -18,8 +27,10 @@ import {
   detectAdminCorrectionIntent,
   extractConciseRuleFallback,
   extractRequestedConsumptionDates,
+  extractRequestedConsumptionDatesWithMeta,
   formatRiyadhTimestamp,
   getRiyadhDateContext,
+  isRefreshOrRequeryPrompt,
   loadAgentSopsAndLessons,
   saveAdminLearnedLesson,
   shouldAllowActionParser,
@@ -32,6 +43,7 @@ export {
   detectAdminCorrectionIntent,
   extractConciseRuleFallback,
   getRiyadhDateContext,
+  isRefreshOrRequeryPrompt,
   loadAgentSopsAndLessons,
   saveAdminLearnedLesson,
   shouldAllowActionParser,
@@ -84,6 +96,95 @@ const CLOSED_PO_STATUSES = new Set([
   'archived',
   'cancelled',
 ]);
+
+function compareItemCodesNumeric(a: string, b: string): number {
+  const numA = parseInt(a.replace(/\D/g, ''), 10);
+  const numB = parseInt(b.replace(/\D/g, ''), 10);
+  if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) {
+    return numA - numB;
+  }
+  return a.localeCompare(b);
+}
+
+type CanonicalNewUserRole = 'admin' | 'SUPERADMIN' | 'FINANCE' | 'inventory' | 'STAFF';
+
+function normalizeNewUserRoleAndPermissions(
+  rawRole: unknown,
+  rawPermissions: unknown
+): {
+  role: CanonicalNewUserRole;
+  permissions: ModulePermissionKey[];
+  jobTitleAr: string;
+} {
+  const r = toEnglishDigits(String(rawRole || '').trim()).toLowerCase();
+  let role: CanonicalNewUserRole = 'STAFF';
+  let jobTitleAr = 'فريق التشغيل';
+  let defaultPermissions: ModulePermissionKey[] = ['inventory', 'meet'];
+
+  if (r === 'superadmin' || r.includes('سوبر')) {
+    role = 'SUPERADMIN';
+    jobTitleAr = 'مدير النظام العام';
+    defaultPermissions = [...ALL_MODULE_PERMISSION_KEYS];
+  } else if (
+    r === 'admin' ||
+    r === 'مدير' ||
+    r === 'ادمن' ||
+    r === 'أدمن' ||
+    r.includes('مدير النظام') ||
+    r.includes('المدير')
+  ) {
+    role = 'admin';
+    jobTitleAr = 'مدير النظام';
+    defaultPermissions = [...ALL_MODULE_PERMISSION_KEYS];
+  } else if (r === 'finance' || r.includes('مالي') || r.includes('محاسب')) {
+    role = 'FINANCE';
+    jobTitleAr = 'قسم المالية';
+    defaultPermissions = ['suppliers', 'inventory', 'meet'];
+  } else if (
+    r === 'inventory' ||
+    r === 'warehouse' ||
+    r.includes('مستودع') ||
+    r.includes('مخزون') ||
+    r.includes('مخزن')
+  ) {
+    role = 'inventory';
+    jobTitleAr = 'مسؤول المستودع والمخزون';
+    defaultPermissions = ['inventory', 'operations', 'meet'];
+  }
+
+  const parsedExplicit = Array.isArray(rawPermissions)
+    ? normalizePermissions(rawPermissions, null)
+    : [];
+  const permissions =
+    parsedExplicit.length > 0 ? parsedExplicit : defaultPermissions;
+
+  return { role, permissions, jobTitleAr };
+}
+
+function maskPasswordInText(text: string, rawPassword: string): string {
+  const cleanPass = String(rawPassword || '').trim();
+  if (!cleanPass || cleanPass.length < 3) return text;
+  return text.split(cleanPass).join('••••••');
+}
+
+function isCreateUserActionType(actionType: unknown): boolean {
+  const t = String(actionType || '').trim().toLowerCase();
+  return (
+    t === 'create_user' ||
+    t === 'add_user' ||
+    t === 'user_create' ||
+    t.includes('create_user') ||
+    t.includes('add_user')
+  );
+}
+
+function extractMissingColName(message: string): string | null {
+  const m1 = message.match(/column\s+(?:\w+\.)?(\w+)\s+does not exist/i);
+  if (m1?.[1]) return m1[1];
+  const m2 = message.match(/Could not find the '(\w+)' column/i);
+  if (m2?.[1]) return m2[1];
+  return null;
+}
 
 function inferArabicJobTitle(row: Record<string, unknown>, isAdmin: boolean): string {
   const existing = String(row.job_title || '').trim();
@@ -303,7 +404,8 @@ export async function loadZahiAgentSettings(
 export async function buildRbacLiveContext(
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
   user: AuthenticatedAgentUser,
-  userPrompt = ''
+  userPrompt = '',
+  recentDateFallbackPrompt = ''
 ) {
   const canInventory = user.isAdmin || user.permissions.includes('inventory');
   const canSuppliers = user.isAdmin || user.permissions.includes('suppliers');
@@ -322,6 +424,7 @@ export async function buildRbacLiveContext(
       tomorrow_riyadh: riyadhCtx.tomorrowRiyadh,
       operational_t_plus_2_date: riyadhCtx.operationalTargetDate,
       current_time_riyadh: riyadhCtx.currentTimeRiyadh,
+      fresh_snapshot_timestamp_ksa: formatRiyadhTimestamp(new Date().toISOString()),
       day_name_ar: riyadhCtx.dayNameAr,
       t_plus_2_day_name_ar: riyadhCtx.tPlus2DayNameAr,
       is_wednesday_off_day: riyadhCtx.isWednesday,
@@ -342,7 +445,17 @@ export async function buildRbacLiveContext(
   };
 
   if (canInventory) {
-    const requestedDates = extractRequestedConsumptionDates(userPrompt, riyadhCtx).slice(0, 10);
+    const directDateMeta = extractRequestedConsumptionDatesWithMeta(userPrompt, riyadhCtx);
+    const combinedDatePrompt =
+      directDateMeta.explicitDates.length > 0 || !recentDateFallbackPrompt
+        ? userPrompt
+        : `${userPrompt}\n${recentDateFallbackPrompt}`;
+    const combinedDateMeta = extractRequestedConsumptionDatesWithMeta(
+      combinedDatePrompt,
+      riyadhCtx
+    );
+    const requestedDates = combinedDateMeta.allDates.slice(0, 10);
+    const explicitDateSet = new Set(combinedDateMeta.explicitDates);
 
     const [
       { data: items },
@@ -387,6 +500,12 @@ export async function buildRbacLiveContext(
         .filter(Boolean)
     );
     const activeItems = rawItems.filter((it) => it.is_admin_only !== true);
+    const activeCodeList = activeItems
+      .map((it) => String(it.item_code || '').trim().toUpperCase())
+      .filter(Boolean)
+      .sort(compareItemCodesNumeric);
+    const activeCodeSet = new Set(activeCodeList);
+
     const recentLogs = (Array.isArray(logs) ? logs : []).filter(
       (log) =>
         user.isAdmin ||
@@ -444,6 +563,76 @@ export async function buildRbacLiveContext(
       rowsByTargetDate.set(td, bucket);
     }
 
+    // Identify dates that lack scheduled history rows (or have 0 totals / missing active items)
+    // so we calculate exact live consumption on-the-fly from techrar_packaging_report + techrar_boq + bom_packaging.
+    const liveFallbackDates = requestedDates.filter((dateStr) => {
+      const dateRows = rowsByTargetDate.get(dateStr) || [];
+      if (dateRows.length === 0) return true;
+      const histTotal = dateRows.reduce((s, r) => s + Number(r.quantity_consumed || 0), 0);
+      if (histTotal === 0) return true;
+      const recordedCodes = new Set(dateRows.map((r) => String(r.item_code || '').toUpperCase()));
+      return activeCodeList.some((c) => !recordedCodes.has(c));
+    });
+
+    const pkgOrdersCountByDate = new Map<string, number>();
+    const cutleryCountByDate = new Map<string, number>();
+    const boqMealsByDate = new Map<string, number>();
+    const boqByItemAndDate = new Map<string, number>();
+
+    if (liveFallbackDates.length > 0) {
+      const [{ data: livePkgRows }, { data: liveBoqRows }, { data: bomRows }] = await Promise.all([
+        supabaseAdmin
+          .from('techrar_packaging_report')
+          .select('report_date, package_name')
+          .in('report_date', liveFallbackDates)
+          .limit(10000),
+        supabaseAdmin
+          .from('techrar_boq')
+          .select('report_date, product_id, quantity')
+          .in('report_date', liveFallbackDates)
+          .limit(10000),
+        supabaseAdmin
+          .from('bom_packaging')
+          .select('inventory_item_code, meal_code, quantity_used'),
+      ]);
+
+      for (const row of livePkgRows || []) {
+        const d = String(row.report_date || '').trim().slice(0, 10);
+        if (!d) continue;
+        pkgOrdersCountByDate.set(d, (pkgOrdersCountByDate.get(d) || 0) + 1);
+        const pkgName = String(row.package_name || '').trim();
+        const cutleryAdd = pkgName.includes('غداء') ? 1 : 2;
+        cutleryCountByDate.set(d, (cutleryCountByDate.get(d) || 0) + cutleryAdd);
+      }
+
+      const bomLookup = new Map<string, number>();
+      for (const bom of bomRows || []) {
+        const invCode = String(bom.inventory_item_code || '').trim().toUpperCase();
+        const mealCode = String(bom.meal_code || '').trim();
+        const qtyUsed = Number(bom.quantity_used || 0);
+        if (!invCode || !mealCode || !Number.isFinite(qtyUsed) || qtyUsed <= 0) continue;
+        const k = `${invCode}__${mealCode}`;
+        bomLookup.set(k, (bomLookup.get(k) || 0) + qtyUsed);
+      }
+
+      for (const boq of liveBoqRows || []) {
+        const d = String(boq.report_date || '').trim().slice(0, 10);
+        const pid = String(boq.product_id || '').trim();
+        const boqQty = Number(boq.quantity || 0);
+        if (!d || !pid || !Number.isFinite(boqQty) || boqQty <= 0) continue;
+        boqMealsByDate.set(d, (boqMealsByDate.get(d) || 0) + boqQty);
+
+        for (const code of activeCodeList) {
+          if (code === 'P7' || code === 'P8' || code === 'P12') continue;
+          const used = bomLookup.get(`${code}__${pid}`);
+          if (used && used > 0) {
+            const sumKey = `${code}__${d}`;
+            boqByItemAndDate.set(sumKey, (boqByItemAndDate.get(sumKey) || 0) + boqQty * used);
+          }
+        }
+      }
+    }
+
     const formattedDeductionRuns = (Array.isArray(deductionLogs) ? deductionLogs : []).map((d) => ({
       target_date: String(d.target_date || '').slice(0, 10),
       status: String(d.status || ''),
@@ -460,43 +649,125 @@ export async function buildRbacLiveContext(
 
     const requestedDatesSummary = requestedDates.map((dateStr) => {
       const dateRows = rowsByTargetDate.get(dateStr) || [];
-      const totalUnits = Math.round(
+      const histTotal = Math.round(
         dateRows.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
       );
-      const nonZeroItems = dateRows
-        .filter((r) => Number(r.quantity_consumed || 0) > 0)
-        .sort((a, b) => Number(b.quantity_consumed || 0) - Number(a.quantity_consumed || 0));
+      const bagsCount = pkgOrdersCountByDate.get(dateStr) || 0;
+      const cutleryCount = cutleryCountByDate.get(dateStr) || 0;
+      const boqMealsCount = Math.round(boqMealsByDate.get(dateStr) || 0);
+
+      const computeLiveItemQty = (code: string): number => {
+        if (code === 'P8' || code === 'P12') return bagsCount;
+        if (code === 'P7') return cutleryCount;
+        const raw = boqByItemAndDate.get(`${code}__${dateStr}`) || 0;
+        return Math.round(raw * 100) / 100;
+      };
+
+      const liveItemsAll = activeCodeList.map((code) => ({
+        item_code: code,
+        item_name_ar: itemNameMap.get(code) || code,
+        target_date: dateStr,
+        quantity_consumed: computeLiveItemQty(code),
+        source: 'live_boq_packaging',
+      }));
+      const liveTotal = Math.round(
+        liveItemsAll.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
+      );
+
+      let finalItems = [...dateRows];
+      let dataSource: 'scheduled_deduction_log' | 'live_boq_packaging' | 'mixed_log_and_live' | 'no_data' =
+        'no_data';
+
+      if (dateRows.length > 0 && (histTotal > 0 || (liveTotal === 0 && bagsCount === 0 && boqMealsCount === 0))) {
+        dataSource = 'scheduled_deduction_log';
+        const existingCodes = new Set(dateRows.map((r) => String(r.item_code || '').toUpperCase()));
+        for (const liveItem of liveItemsAll) {
+          if (!existingCodes.has(liveItem.item_code) && liveItem.quantity_consumed > 0) {
+            finalItems.push(liveItem);
+            dataSource = 'mixed_log_and_live';
+          }
+        }
+      } else if (liveTotal > 0 || bagsCount > 0 || boqMealsCount > 0) {
+        dataSource = 'live_boq_packaging';
+        finalItems = liveItemsAll;
+      }
+
+      finalItems.sort((a, b) =>
+        compareItemCodesNumeric(String(a.item_code || ''), String(b.item_code || ''))
+      );
+
+      const totalUnits = Math.round(
+        finalItems.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
+      );
+      const nonZeroItems = finalItems.filter((r) => Number(r.quantity_consumed || 0) > 0);
+      const hasRecords =
+        dataSource === 'live_boq_packaging' ||
+        dataSource === 'scheduled_deduction_log' ||
+        dataSource === 'mixed_log_and_live';
+
+      const sourceLabelAr =
+        dataSource === 'live_boq_packaging'
+          ? 'حساب مباشر حي من تقارير التغليف و BOQ (techrar_packaging_report + techrar_boq + bom_packaging)'
+          : dataSource === 'mixed_log_and_live'
+          ? 'سجل الخصم اليومي المجدول (inventory_consumption_history) مكمّل بالحساب الحي للأصناف المفعلة حديثاً'
+          : dataSource === 'scheduled_deduction_log'
+          ? 'سجل الخصم اليومي المجدول (inventory_consumption_history)'
+          : 'لا توجد بيانات خصم أو تقارير BOQ/تغليف مسجلة لهذا التاريخ';
 
       let clarificationAr = '';
-      if (dateRows.length === 0) {
-        clarificationAr = `لا توجد سجلات استهلاك مسجلة في inventory_consumption_history لتاريخ target_date=${dateStr}.`;
+      if (dataSource === 'live_boq_packaging') {
+        clarificationAr = `تنبيه المصدر: لم يُدرج تاريخ target_date=${dateStr} في inventory_consumption_history بعد، لذا تم احتساب الأرقام حياً الآن من تقارير techrar_packaging_report (${bagsCount} طلب) و techrar_boq (${boqMealsCount} وجبة) مع جدول bom_packaging.`;
+      } else if (dataSource === 'no_data') {
+        clarificationAr = `لا توجد سجلات استهلاك في inventory_consumption_history ولا بيانات في techrar_packaging_report أو techrar_boq لتاريخ target_date=${dateStr} حتى الآن.`;
       } else if (dateStr === riyadhCtx.todayRiyadh && ranTodayRun) {
-        clarificationAr = `سجل ${dateStr} يمثل استهلاك يوم التسليم ${dateStr}. أما تشغيل الخصم اليومي الذي نُفذ صباح اليوم بتوقيت الرياض فكان لتاريخ T+2 (${ranTodayRun.target_date}).`;
+        clarificationAr = `سجل ${dateStr} يمثل استهلاك يوم التسليم ${dateStr} من سجل الخصم المجدول. أما تشغيل الخصم اليومي الذي نُفذ صباح اليوم بتوقيت الرياض فكان لتاريخ T+2 (${ranTodayRun.target_date}).`;
       } else if (dateStr === riyadhCtx.operationalTargetDate) {
         clarificationAr = `هذا السجل يخص يوم التسليم المستهدف T+2 (${dateStr}) المرتبط بدورة تحضير اليوم (${riyadhCtx.todayRiyadh}).`;
       }
 
       return {
         target_date: dateStr,
+        is_explicitly_requested: explicitDateSet.has(dateStr),
         is_today_riyadh: dateStr === riyadhCtx.todayRiyadh,
         is_operational_t_plus_2: dateStr === riyadhCtx.operationalTargetDate,
-        has_records: dateRows.length > 0,
+        has_records: hasRecords,
+        data_source: dataSource,
+        source_label_ar: sourceLabelAr,
+        packaging_orders_count: bagsCount > 0 ? bagsCount : undefined,
+        boq_total_meals: boqMealsCount > 0 ? boqMealsCount : undefined,
         total_units_consumed: totalUnits,
-        items: nonZeroItems.length > 0 ? nonZeroItems : dateRows.slice(0, 6),
+        items: nonZeroItems.length > 0 ? nonZeroItems : finalItems,
         ...(clarificationAr ? { clarification_ar: clarificationAr } : {}),
       };
     });
 
-    const recentDatesTotals = Array.from(rowsByTargetDate.entries())
-      .sort((a, b) => b[0].localeCompare(a[0]))
-      .slice(0, 7)
-      .map(([td, list]) => ({
+    const recentDatesTotalsMap = new Map<
+      string,
+      { target_date: string; total_units_consumed: number; item_count: number; data_source: string }
+    >();
+    for (const [td, list] of rowsByTargetDate.entries()) {
+      recentDatesTotalsMap.set(td, {
         target_date: td,
         total_units_consumed: Math.round(
           list.reduce((s, r) => s + Number(r.quantity_consumed || 0), 0)
         ),
         item_count: list.length,
-      }));
+        data_source: 'scheduled_deduction_log',
+      });
+    }
+    for (const reqDateEntry of requestedDatesSummary) {
+      if (reqDateEntry.has_records && !recentDatesTotalsMap.has(reqDateEntry.target_date)) {
+        recentDatesTotalsMap.set(reqDateEntry.target_date, {
+          target_date: reqDateEntry.target_date,
+          total_units_consumed: reqDateEntry.total_units_consumed,
+          item_count: reqDateEntry.items.length,
+          data_source: reqDateEntry.data_source,
+        });
+      }
+    }
+    const recentDatesTotals = Array.from(recentDatesTotalsMap.values())
+      .sort((a, b) => b.target_date.localeCompare(a.target_date))
+      .slice(0, 7);
 
     context.inventory = {
       total_items: activeItems.length,
@@ -719,7 +990,7 @@ export async function fetchUnifiedConversation(
       pending_action_id: row.pending_action_id ?? null,
       action_status: linkedAction ? linkedAction.status : row.action_status ?? 'none',
       created_at: String(row.created_at),
-      pending_action: linkedAction,
+      pending_action: sanitizePendingActionForClient(linkedAction),
     };
   });
 }
@@ -770,6 +1041,9 @@ export function canUserExecuteActionType(
   user: AuthenticatedAgentUser,
   actionType: string
 ): boolean {
+  if (isCreateUserActionType(actionType)) {
+    return user.isAdmin;
+  }
   if (user.isAdmin) return true;
   const lower = actionType.toLowerCase();
   if (lower.includes('visibility') || lower.includes('admin_only')) {
@@ -801,6 +1075,142 @@ async function executeFallbackTableAction(
   const payload = (action.payload || {}) as Record<string, unknown>;
   const executorName = executor.displayName;
   const isAdmin = executor.isAdmin;
+
+  if (isCreateUserActionType(t)) {
+    if (!isAdmin) {
+      return {
+        success: false,
+        message: 'إنشاء حسابات مستخدمين جدد مقتصر على الإدارة (ADMIN / SUPERADMIN) فقط.',
+      };
+    }
+
+    const cleanUsername = toEnglishDigits(
+      String(payload.username || '').trim().replace(/^@+/, '').replace(/\s+/g, '')
+    );
+    if (!cleanUsername || cleanUsername.length < 2) {
+      return { success: false, message: 'اسم المستخدم غير صالح أو مفقود.' };
+    }
+
+    const rawPasswordHash = String(payload.password_hash || '').trim();
+    const rawPasswordPlain = String(payload.password || '').trim();
+    let finalPasswordHash = rawPasswordHash;
+    if (!finalPasswordHash.startsWith('$2')) {
+      if (!rawPasswordPlain || rawPasswordPlain.length < 4) {
+        return {
+          success: false,
+          message: 'كلمة المرور غير صالحة (يجب أن لا تقل عن 4 خانات).',
+        };
+      }
+      finalPasswordHash = await bcrypt.hash(rawPasswordPlain, 10);
+    }
+
+    const escapedUsername = cleanUsername.replace(/[%_\\]/g, '\\$&');
+    const { data: existingRows, error: checkErr } = await supabaseAdmin
+      .from('app_users')
+      .select('id, username')
+      .ilike('username', escapedUsername);
+
+    if (checkErr) {
+      return { success: false, message: `تعذر التحقق من اسم المستخدم: ${checkErr.message}` };
+    }
+
+    const exactDuplicate = (existingRows || []).find(
+      (r) => String(r.username || '').trim().toLowerCase() === cleanUsername.toLowerCase()
+    );
+    if (exactDuplicate) {
+      return {
+        success: false,
+        message: toEnglishDigits(`اسم المستخدم @${exactDuplicate.username} مسجل مسبقاً في النظام.`),
+      };
+    }
+
+    const { role: normalizedRole, permissions: cleanPerms, jobTitleAr } =
+      normalizeNewUserRoleAndPermissions(payload.role, payload.permissions);
+
+    const nameAr = String(payload.name_ar || cleanUsername).trim() || cleanUsername;
+    const nameEn = String(payload.name_en || nameAr || cleanUsername).trim() || cleanUsername;
+    const jobTitle = String(payload.job_title || jobTitleAr).trim() || jobTitleAr;
+    const rawEmail = String(payload.email || '').trim();
+    const cleanEmail = rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : null;
+    const legacySections = toLegacyAllowedSections(cleanPerms);
+
+    const insertPayload: Record<string, unknown> = {
+      username: cleanUsername,
+      password: finalPasswordHash,
+      role: normalizedRole,
+      name_ar: nameAr,
+      name_en: nameEn,
+      job_title: jobTitle,
+      email: cleanEmail,
+      permissions: cleanPerms,
+      allowed_sections: legacySections,
+    };
+
+    let createdUser: Record<string, unknown> | null = null;
+    let insertErrorMessage: string | null = null;
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const { data: insData, error: insErr } = await supabaseAdmin
+        .from('app_users')
+        .insert(insertPayload)
+        .select('id, username, role, name_ar, job_title, email')
+        .single();
+
+      if (!insErr && insData) {
+        createdUser = insData as Record<string, unknown>;
+        insertErrorMessage = null;
+        break;
+      }
+
+      if (insErr && isMissingColumnSupabaseError(insErr)) {
+        const missingCol = extractMissingColName(insErr.message || '');
+        if (
+          missingCol &&
+          missingCol in insertPayload &&
+          !['username', 'password', 'role'].includes(missingCol)
+        ) {
+          delete insertPayload[missingCol];
+          continue;
+        }
+      }
+
+      insertErrorMessage = insErr?.message || 'تعذر إنشاء المستخدم في قاعدة البيانات';
+      break;
+    }
+
+    if (!createdUser) {
+      return {
+        success: false,
+        message: insertErrorMessage || 'تعذر إنشاء المستخدم الجديد.',
+      };
+    }
+
+    await logSystemAction({
+      user_id: executor.id,
+      username: executor.username,
+      employee_name: executor.displayName,
+      module: 'users',
+      action_type: 'create',
+      entity_ref: cleanUsername,
+      summary_ar: `إنشاء حساب مستخدم جديد عبر Zahi Agent (@${cleanUsername} - ${normalizedRole})`,
+      details: {
+        created_user_id: createdUser.id ?? null,
+        username: cleanUsername,
+        name_ar: nameAr,
+        role: normalizedRole,
+        permissions: cleanPerms,
+        email: cleanEmail,
+      },
+      source: String(payload.source_channel || 'web'),
+    });
+
+    return {
+      success: true,
+      message: toEnglishDigits(
+        `تم إنشاء حساب المستخدم بنجاح:\n• الاسم: ${nameAr}\n• اسم الدخول: @${cleanUsername}\n• الدور: ${normalizedRole}\n• الصلاحيات: ${cleanPerms.join(', ')}`
+      ),
+    };
+  }
 
   if (t.includes('visibility') || t.includes('admin_only')) {
     if (!isAdmin) {
@@ -1125,11 +1535,14 @@ export async function executePendingActionViaRpc(
     }
   }
 
-  const rpcRes = await supabaseAdmin.rpc('zahi_agent_execute_action', {
-    p_action_id: action.id,
-  });
+  const skipSqlRpc = isCreateUserActionType(action.action_type);
+  const rpcRes = skipSqlRpc
+    ? { data: null, error: null }
+    : await supabaseAdmin.rpc('zahi_agent_execute_action', {
+        p_action_id: action.id,
+      });
 
-  if (!rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
+  if (!skipSqlRpc && !rpcRes.error && rpcRes.data && typeof rpcRes.data === 'object') {
     const rpcPayload = rpcRes.data as { success?: boolean; message?: string };
     if (rpcPayload.success === true) {
       await supabaseAdmin
@@ -1161,16 +1574,27 @@ export async function executePendingActionViaRpc(
     }
   }
 
-  // Fallback for structured action types if RPC didn't handle the action
+  // Fallback for structured action types (create_user, tasks, transfers, visibility, etc.)
   const fallbackResult = await executeFallbackTableAction(
     supabaseAdmin,
     action,
     executor
   );
   if (fallbackResult && fallbackResult.success) {
+    const cleanCompletedPayload =
+      action.payload && typeof action.payload === 'object' ? { ...action.payload } : null;
+    if (cleanCompletedPayload) {
+      delete cleanCompletedPayload.password;
+      delete cleanCompletedPayload.password_hash;
+    }
+
     await supabaseAdmin
       .from('telegram_pending_actions')
-      .update({ status: 'executed' })
+      .update(
+        cleanCompletedPayload
+          ? { status: 'executed', payload: cleanCompletedPayload }
+          : { status: 'executed' }
+      )
       .eq('id', action.id);
 
     await supabaseAdmin
@@ -1245,11 +1669,46 @@ function parseJsonResponseSafely(rawText: string): {
   };
 }
 
+function parseOfflineCreateUserFromPrompt(prompt: string): {
+  username: string;
+  password: string;
+  name_ar: string;
+  email: string | null;
+  role: string;
+} | null {
+  const clean = toEnglishDigits(prompt || '').trim();
+  const isCreateIntent =
+    /(?:أنشئ|انشئ|إنشاء|انشاء|أضف|اضف|إضافة|اعمل|سوي|create|add)\s+(?:حساب\s+)?(?:مستخدم|موظف|حساب|user)/i.test(
+      clean
+    );
+  if (!isCreateIntent) return null;
+
+  const uMatch = clean.match(
+    /(?:username|user_name|اسم\s+المستخدم|اسم\s+الدخول|اليوزر)\s*[:=]\s*(@?[a-zA-Z0-9._-]{2,40})/i
+  );
+  const pMatch = clean.match(
+    /(?:password|pass|كلمة\s+المرور|كلمة\s+السر|الباسورد|الرمز)\s*[:=]\s*(\S{4,64})/i
+  );
+  const nameMatch = clean.match(/(?:name_ar|الاسم|الاسم\s+بالعربي)\s*[:=]\s*([^\n،,;]{2,60})/i);
+  const emailMatch = clean.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+  const roleMatch = clean.match(/(?:role|الدور|الصلاحية|القسم)\s*[:=]\s*([^\n،,;]{2,40})/i);
+
+  if (!uMatch && !pMatch) return null;
+
+  const username = uMatch ? uMatch[1].replace(/^@+/, '').trim() : '';
+  const password = pMatch ? pMatch[1].trim() : '';
+  const nameAr = nameMatch ? nameMatch[1].trim() : username;
+  const email = emailMatch ? emailMatch[1].trim() : null;
+  const role = roleMatch ? roleMatch[1].trim() : 'STAFF';
+
+  return { username, password, name_ar: nameAr, email, role };
+}
+
 function buildDeterministicLiveReply(
   prompt: string,
   context: Record<string, unknown>,
   user: AuthenticatedAgentUser,
-  options?: { isAdminCorrection?: boolean }
+  options?: { isAdminCorrection?: boolean; allowActionParser?: boolean }
 ): { reply: string; proposed_action: ProposedAgentAction | null; learned_rule: string | null } {
   const cleanPrompt = toEnglishDigits(prompt).trim();
   const q = cleanPrompt.toLowerCase();
@@ -1270,6 +1729,7 @@ function buildDeterministicLiveReply(
         today_riyadh?: string;
         operational_t_plus_2_date?: string;
         current_time_riyadh?: string;
+        fresh_snapshot_timestamp_ksa?: string;
         day_name_ar?: string;
       }
     | undefined;
@@ -1289,9 +1749,14 @@ function buildDeterministicLiveReply(
           ran_today_morning_deduction_for?: string | null;
           requested_dates_consumption?: Array<{
             target_date: string;
+            is_explicitly_requested?: boolean;
             is_today_riyadh: boolean;
             is_operational_t_plus_2: boolean;
             has_records: boolean;
+            data_source?: string;
+            source_label_ar?: string;
+            packaging_orders_count?: number;
+            boq_total_meals?: number;
             total_units_consumed: number;
             items: Array<{ item_code: string; item_name_ar: string; quantity_consumed: number }>;
             clarification_ar?: string;
@@ -1323,6 +1788,96 @@ function buildDeterministicLiveReply(
       }
     | undefined;
 
+  // Handle user creation requests deterministically if LLM providers are offline
+  const createIntentMatch =
+    /(?:أنشئ|انشئ|إنشاء|انشاء|أضف|اضف|إضافة|اعمل|سوي|create|add)\s+(?:حساب\s+)?(?:مستخدم|موظف|حساب|user)/i.test(
+      cleanPrompt
+    );
+  if (createIntentMatch && options?.allowActionParser) {
+    if (!user.isAdmin) {
+      return {
+        reply: `المعذرة يا ${user.displayName}، إنشاء حسابات مستخدمين جدد مقتصر على الإدارة (ADMIN / SUPERADMIN) فقط.`,
+        proposed_action: null,
+        learned_rule: null,
+      };
+    }
+    const parsedUser = parseOfflineCreateUserFromPrompt(cleanPrompt);
+    if (!parsedUser || !parsedUser.username || !parsedUser.password) {
+      return {
+        reply:
+          'أبشر يا ' +
+          user.displayName +
+          '، لتجهيز إنشاء المستخدم يرجى تزويدي باسم المستخدم (`username`) وكلمة المرور (`password`) والدور المطلوب (`admin` أو `FINANCE` أو `inventory` أو `STAFF`).',
+        proposed_action: null,
+        learned_rule: null,
+      };
+    }
+    const norm = normalizeNewUserRoleAndPermissions(parsedUser.role, null);
+    return {
+      reply: toEnglishDigits(
+        `تم تجهيز طلب إنشاء مستخدم جديد:\n• الاسم: ${parsedUser.name_ar}\n• اسم المستخدم: @${parsedUser.username}\n• الدور: ${norm.role}\n• الصلاحيات: ${norm.permissions.join(', ')}\n• كلمة المرور: ••••••\n\nهل تعتمد إنشاء هذا المستخدم؟`
+      ),
+      proposed_action: {
+        action_type: 'create_user',
+        summary_ar: `إنشاء مستخدم جديد: ${parsedUser.name_ar} (@${parsedUser.username}) — الدور: ${norm.role}`,
+        estimated_amount_sar: 0,
+        quantity: 1,
+        payload: {
+          username: parsedUser.username,
+          password: parsedUser.password,
+          name_ar: parsedUser.name_ar,
+          email: parsedUser.email,
+          role: norm.role,
+          permissions: norm.permissions,
+        },
+      },
+      learned_rule: null,
+    };
+  }
+
+  // Handle live refresh / re-query requests cleanly without any error banner
+  if (isRefreshOrRequeryPrompt(cleanPrompt)) {
+    const sections: string[] = [
+      `تم تحديث البيانات الحية مباشرة من Supabase بتوقيت الرياض (**${
+        timeCtx?.fresh_snapshot_timestamp_ksa || `${timeCtx?.today_riyadh || ''} ${timeCtx?.current_time_riyadh || ''}`
+      }**):`,
+    ];
+
+    if (inv) {
+      sections.push(`• **نواقص المخزون الحرجة:** ${inv.critical_shortages_count} أصناف`);
+      const requested = inv.consumption_analytics?.requested_dates_consumption || [];
+      const activeSnap =
+        requested.find((r) => r.is_explicitly_requested && r.has_records) ||
+        requested.find((r) => r.is_today_riyadh && r.has_records) ||
+        requested.find((r) => r.has_records) ||
+        requested[0];
+      if (activeSnap) {
+        const topItems = (activeSnap.items || [])
+          .filter((it) => it.quantity_consumed > 0)
+          .slice(0, 6)
+          .map((it) => `${it.item_code}: ${it.quantity_consumed}`)
+          .join(' | ');
+        sections.push(
+          `• **الاستهلاك لتاريخ \`${activeSnap.target_date}\`** (${activeSnap.source_label_ar || activeSnap.data_source || 'النظام'}): **${activeSnap.total_units_consumed} وحدة**${
+            topItems ? ` (${topItems})` : ''
+          }`
+        );
+      }
+    }
+
+    if (sup) {
+      sections.push(
+        `• **مستحقات الموردين المفتوحة:** ${sup.total_open_dues_sar.toLocaleString('en-US')} ر.س | **أوامر الشراء النشطة:** ${sup.active_purchase_orders_count}`
+      );
+    }
+
+    return {
+      reply: toEnglishDigits(sections.join('\n')),
+      proposed_action: null,
+      learned_rule: null,
+    };
+  }
+
   if (
     q.includes('استهلاك') ||
     q.includes('استهلك') ||
@@ -1342,26 +1897,28 @@ function buildDeterministicLiveReply(
     const tPlus2Str = ca?.operational_t_plus_2_date || timeCtx?.operational_t_plus_2_date || '';
     const requested = ca?.requested_dates_consumption || [];
     const exactMatch =
-      requested.find((r) => !r.is_today_riyadh && !r.is_operational_t_plus_2 && r.has_records) ||
+      requested.find((r) => r.is_explicitly_requested && r.has_records) ||
+      requested.find((r) => r.is_explicitly_requested) ||
+      requested.find((r) => r.is_today_riyadh && r.has_records) ||
       requested.find((r) => r.is_today_riyadh) ||
       requested[0];
 
     if (exactMatch) {
-      const topLines = (exactMatch.items || [])
+      const nonZeroLines = (exactMatch.items || [])
         .filter((it) => it.quantity_consumed > 0)
-        .slice(0, 6)
         .map((it) => `- **${it.item_name_ar} (${it.item_code})**: ${it.quantity_consumed} وحدة`)
         .join('\n');
+      const sourceText = exactMatch.source_label_ar ? `\n• **المصدر:** ${exactMatch.source_label_ar}` : '';
       const note = exactMatch.clarification_ar ? `\n\n📌 ${exactMatch.clarification_ar}` : '';
       const tPlus2Row = requested.find((r) => r.target_date === tPlus2Str);
       const tPlus2Line =
-        tPlus2Row && tPlus2Row.target_date !== exactMatch.target_date
+        tPlus2Row && tPlus2Row.target_date !== exactMatch.target_date && tPlus2Row.has_records
           ? `\n- استهلاك تاريخ التسليم المستهدف T+2 (**${tPlus2Row.target_date}**): **${tPlus2Row.total_units_consumed}** وحدة.`
           : '';
       return {
         reply: toEnglishDigits(
-          `تاريخ الرياض اليوم: **${todayStr}** (الساعة ${timeCtx?.current_time_riyadh || ''}).\n- إجمالي الاستهلاك المسجل لتاريخ \`target_date = ${exactMatch.target_date}\`: **${exactMatch.total_units_consumed} وحدة**${
-            topLines ? `\n${topLines}` : ''
+          `تاريخ الرياض اليوم: **${todayStr}** (الساعة ${timeCtx?.current_time_riyadh || ''}).\n- إجمالي الاستهلاك لتاريخ \`target_date = ${exactMatch.target_date}\`: **${exactMatch.total_units_consumed} وحدة**${sourceText}${
+            nonZeroLines ? `\n${nonZeroLines}` : ''
           }${tPlus2Line}${note}`
         ),
         proposed_action: null,
@@ -1561,6 +2118,10 @@ export async function generateZahiAgentResponse(params: {
     .map((m) => `${m.sender === 'user' ? 'المستخدم' : 'Zahi Agent'} (${m.channel}): ${m.content}`)
     .join('\n');
 
+  const allowedActionList = user.isAdmin
+    ? '"create_purchase_order" | "record_payment" | "adjust_stock" | "transfer_stock" | "create_task" | "toggle_item_visibility" | "create_user"'
+    : '"create_purchase_order" | "record_payment" | "adjust_stock" | "transfer_stock" | "create_task"';
+
   const systemPrompt = `أنت **Zahi Agent**، المساعد التشغيلي الذكي لبرج مراقبة مطاعم زاهي (Zahi Control Tower).
 المستخدم الحالي الذي يخاطبك الآن: **${user.displayName}** (المسمى: ${user.jobTitle || user.role} | الدور: ${user.role} | اسم الدخول: @${user.username}).
 خاطب المستخدم دائماً باحترام وباسمه الحقيقي (${user.displayName}) وبأسلوب سعودي راقٍ وقريب.
@@ -1584,13 +2145,21 @@ ${sopsText}
 ${lessonsText}
 
 القواعد الصارمة:
-1. استفسارات القراءة (Read / Query): أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بلطف وأخبره أن صلاحياته لا تغطي القسم.
+1. استفسارات القراءة والتحديث (Read / Refresh):
+   - أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بلطف وأخبره أن صلاحياته لا تغطي القسم.
+   - إذا طلب المستخدم تحديث معلوماتك أو إعادة الفحص ("حدث معلوماتك"، "شيك مرة ثانية"، "تأكد من النظام"، "اعرض البيانات المحدثة")، اعتمد البيانات الحية المجلوبة تواً من Supabase في \`liveContext\` بتوقيت \`fresh_snapshot_timestamp_ksa\` ولخّص أحدث حالة بدون أخطاء وبدون إنشاء أي إجراء تغييري (\`"proposed_action": null\`).
 2. بوابة الاعتماد الصارمة لأي تعديل (Write-Approval Gate):
    - يُمنع منعاً باتاً تعديل قاعدة البيانات أو تنفيذ أي إجراء تغييري مباشرة دون موافقة صريحة من المستخدم!
-   - عند وجود طلب إنشاء أو تعديل فعلي (أمر شراء، دفعة مالية، تعديل مخزون، تحويل داخلي، إسناد مهمة، تفعيل ظهور صنف)، جهّز الحقل \`proposed_action\` بالبيانات الدقيقة، ولخّص التفاصيل بوضوح في \`reply\` (بما في ذلك نوع الدفع لأمر الشراء: \`سداد كامل\` أو \`عربون + جدولة دفعات\` أو \`آجل\`، ونافذة الاستلام: \`3:00 PM - 10:00 PM KSA\`)، واختم بالسؤال الصريح: **"هل تعتمد تنفيذ هذا الإجراء؟"**
-3. دقة تواريخ الاستهلاك: عند السؤال عن "استهلاك اليوم" أو أي تاريخ محدد، راجع \`inventory.consumption_analytics.requested_dates_consumption\` واذكر \`target_date\` صراحةً، ولا تخلط \`consumed_quantity\` مع تاريخ اليوم.
-4. قراءة الصور والفواتير (Multimodal Vision): إذا أرفق المستخدم صورة أو فاتورة أو سند استلام أو باركود أو PDF، اقرأ جميع التفاصيل والأصناف والكميات والأسعار والإجمالي واسم المورد بدقة، وقارنها ببيانات النظام، ثم اعرضها للمستخدم واسأله إذا كان يرغب باعتماد تسجيلها.
-5. أخرج دائماً JSON صالحاً بهذا الشكل فقط:
+   - عند وجود طلب إنشاء أو تعديل فعلي (أمر شراء، دفعة مالية، تعديل مخزون، تحويل داخلي، إسناد مهمة، تفعيل ظهور صنف، أو إنشاء مستخدم للادمن فقط)، جهّز الحقل \`proposed_action\` بالبيانات الدقيقة، ولخّص التفاصيل بوضوح في \`reply\` (بما في ذلك نوع الدفع لأمر الشراء: \`سداد كامل\` أو \`عربون + جدولة دفعات\` أو \`آجل\`، ونافذة الاستلام: \`3:00 PM - 10:00 PM KSA\`)، واختم بالسؤال الصريح: **"هل تعتمد تنفيذ هذا الإجراء؟"**
+3. دقة تواريخ الاستهلاك والحساب الحي المباشر:
+   - عند السؤال عن "استهلاك اليوم" أو "اليوم 13" أو "13 ديسمبر" أو أي تاريخ محدد، راجع \`inventory.consumption_analytics.requested_dates_consumption\` واذكر \`target_date\` صراحةً (**YYYY-MM-DD**).
+   - بيّن بوضوح مصدر الرقم المذكور في \`source_label_ar\` (\`scheduled_deduction_log\` من سجل الخصم اليومي المجدول، أو \`live_boq_packaging\` المحسوب حياً ومباشرة من \`techrar_packaging_report\` و \`techrar_boq\` + \`bom_packaging\`). ولا تستبدل أبداً تاريخاً مطلوباً بتقرير تاريخ أقدم!
+4. إنشاء مستخدم جديد (\`create_user\` — مخصص لـ ADMIN / SUPERADMIN فقط):
+   - إذا لم يكن المستخدم أدمن (\`user.is_admin === false\`) وطلب إنشاء مستخدم، ارفض بأدب وأخبره أن إنشاء الحسابات محصور للإدارة فقط واجعل \`"proposed_action": null\`.
+   - للأدمن فقط: استخرج \`username\` (مطلوب) و \`password\` (مطلوب، لا يقل عن 4 خانات) و \`name_ar\` (افتراضياً = \`username\`) و \`email\` (اختياري) و \`role\` (\`admin\` أو \`FINANCE\` أو \`inventory\` أو \`STAFF\`) و \`permissions\` (اختياري). إذا نقص \`username\` أو \`password\` اجعل \`"proposed_action": null\` واطلبهما بأدب من الأدمن.
+   - تحذير أمني صارم: لا تكتب كلمة المرور الخام أبداً في \`reply\` أو \`summary_ar\` — اعرضها دائماً مقنّعة بهذا الشكل \`••••••\` واختم بـ **"هل تعتمد إنشاء هذا المستخدم؟"**.
+5. قراءة الصور والفواتير (Multimodal Vision): إذا أرفق المستخدم صورة أو فاتورة أو سند استلام أو باركود أو PDF، اقرأ جميع التفاصيل والأصناف والكميات والأسعار والإجمالي واسم المورد بدقة، وقارنها ببيانات النظام، ثم اعرضها للمستخدم واسأله إذا كان يرغب باعتماد تسجيلها.
+6. أخرج دائماً JSON صالحاً بهذا الشكل فقط:
 {
   "reply": "ردك المختصر والمهني باللهجة السعودية البيضاء وأرقام 0-9",
   "learned_rule": ${
@@ -1600,13 +2169,13 @@ ${lessonsText}
   },
   "proposed_action": ${
     allowActionParser
-      ? 'null | { "action_type": "create_purchase_order" | "record_payment" | "adjust_stock" | "transfer_stock" | "create_task" | "toggle_item_visibility", "summary_ar": "وصف مختصر للإجراء", "estimated_amount_sar": 0, "quantity": 0, "payload": { "item_code": "...", "quantity": 0, "quantity_cartons": 0, "delta": 0, "supplier_id": "...", "total_cost": 0, "payment_type": "سداد كامل | عربون + جدولة دفعات | آجل", "amount": 0, "po_number": "...", "title": "...", "assigned_to_username": "...", "is_admin_only": false, "summary_ar": "..." } }'
+      ? `null | { "action_type": ${allowedActionList}, "summary_ar": "وصف مختصر للإجراء بدون كلمة مرور", "estimated_amount_sar": 0, "quantity": 0, "payload": { "item_code": "...", "quantity": 0, "quantity_cartons": 0, "delta": 0, "supplier_id": "...", "total_cost": 0, "payment_type": "سداد كامل | عربون + جدولة دفعات | آجل", "amount": 0, "po_number": "...", "title": "...", "assigned_to_username": "...", "is_admin_only": false, "username": "...", "password": "...", "name_ar": "...", "email": "...", "role": "admin | FINANCE | inventory | STAFF", "permissions": ["..."], "summary_ar": "..." } }`
       : 'null'
   }
 }
 - ${
     allowActionParser
-      ? 'ضع proposed_action فقط إذا طلب المستخدم صراحةً تنفيذ إجراء تغييري وكانت الصلاحية متوفرة والبيانات موجودة في الـ Context.'
+      ? 'ضع proposed_action فقط إذا طلب المستخدم صراحةً تنفيذ إجراء تغييري وكانت الصلاحية متوفرة والبيانات المطلوبة مكتملة.'
       : 'ممنوع وضع proposed_action لهذه الرسالة: اجعل "proposed_action": null دائماً والإجابة نصية فقط.'
   }
 ${
@@ -1794,6 +2363,7 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
   // Priority 4: 100% Live Supabase deterministic engine
   const deterministic = buildDeterministicLiveReply(effectivePrompt, liveContext, user, {
     isAdminCorrection,
+    allowActionParser,
   });
   return finalizeResult(deterministic, 'Zahi Live Engine');
 }
@@ -1803,6 +2373,13 @@ function buildPendingApprovalSummary(proposed: ProposedAgentAction, rawReply: st
   const actionType = String(proposed.action_type || '').toLowerCase();
   const payload = (proposed.payload || {}) as Record<string, unknown>;
   const extraLines: string[] = [];
+
+  if (isCreateUserActionType(actionType)) {
+    const hasQuestion = cleanReply.includes('هل تعتمد إنشاء هذا المستخدم');
+    return hasQuestion
+      ? toEnglishDigits(cleanReply)
+      : toEnglishDigits(`${cleanReply}\n\n⏳ **بانتظار موافقتك:** هل تعتمد إنشاء هذا المستخدم؟`);
+  }
 
   if (actionType.includes('po') || actionType.includes('purchase')) {
     const payType = String(payload.payment_type || 'آجل').trim();
@@ -1862,7 +2439,7 @@ export async function runZahiAgentTurn(params: {
     actionStatus: 'none',
   });
 
-  // 2. Load RBAC context (with staff directory & Riyadh consumption history), settings, messages, SOPs & Lessons
+  // 2. Load RBAC context (with staff directory & Riyadh live/scheduled consumption history), settings, messages, SOPs & Lessons
   const isAdminCorrection = user.isAdmin && detectAdminCorrectionIntent(cleanPrompt);
   const hasAttachment = Boolean(
     (Array.isArray(images) && images.length > 0) || attachment?.base64 || resolvedAttachmentUrl
@@ -1870,13 +2447,26 @@ export async function runZahiAgentTurn(params: {
   const allowActionParser =
     !isAdminCorrection && shouldAllowActionParser(cleanPrompt, hasAttachment);
   const riyadhCtx = getRiyadhDateContext();
+  const isRefreshPrompt = isRefreshOrRequeryPrompt(cleanPrompt);
 
-  const [liveContext, settings, recentMessages, learningMemory] = await Promise.all([
-    buildRbacLiveContext(supabaseAdmin, user, cleanPrompt),
+  let recentMessages: UnifiedAgentMessage[] = [];
+  let recentDateFallbackPrompt = '';
+  if (isRefreshPrompt) {
+    recentMessages = await fetchUnifiedConversation(supabaseAdmin, user, 16);
+    recentDateFallbackPrompt = recentMessages
+      .filter((m) => m.sender === 'user')
+      .slice(-4)
+      .map((m) => m.content)
+      .join('\n');
+  }
+
+  const [liveContext, settings, fetchedRecentMessages, learningMemory] = await Promise.all([
+    buildRbacLiveContext(supabaseAdmin, user, cleanPrompt, recentDateFallbackPrompt),
     loadZahiAgentSettings(supabaseAdmin),
-    fetchUnifiedConversation(supabaseAdmin, user, 16),
+    isRefreshPrompt ? Promise.resolve(recentMessages) : fetchUnifiedConversation(supabaseAdmin, user, 16),
     loadAgentSopsAndLessons(supabaseAdmin),
   ]);
+  recentMessages = fetchedRecentMessages;
 
   // 3. Generate response (Gemini Vision / Text -> OpenRouter -> DeepSeek -> Live Engine)
   const llmResult = await generateZahiAgentResponse({
@@ -1935,8 +2525,119 @@ export async function runZahiAgentTurn(params: {
     const proposed = llmResult.proposed_action;
 
     if (!canUserExecuteActionType(user, proposed.action_type)) {
-      finalReply =
-        `المعذرة يا ${user.displayName}، صلاحيات حسابك الحالية ما تسمح بتنفيذ هذا الإجراء. إذا تبي نرفعه للإدارة خبرني.`;
+      finalReply = isCreateUserActionType(proposed.action_type)
+        ? `المعذرة يا ${user.displayName}، إنشاء حسابات مستخدمين جدد مقتصر على الإدارة (ADMIN / SUPERADMIN) فقط.`
+        : `المعذرة يا ${user.displayName}، صلاحيات حسابك الحالية ما تسمح بتنفيذ هذا الإجراء. إذا تبي نرفعه للإدارة خبرني.`;
+    } else if (isCreateUserActionType(proposed.action_type)) {
+      const rawPayload = (proposed.payload || {}) as Record<string, unknown>;
+      const cleanUsername = toEnglishDigits(
+        String(rawPayload.username || '').trim().replace(/^@+/, '').replace(/\s+/g, '')
+      );
+      const rawPassword = String(rawPayload.password || '').trim();
+      const rawEmail = String(rawPayload.email || '').trim();
+      const cleanEmail =
+        rawEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : null;
+
+      if (rawPassword) {
+        finalReply = maskPasswordInText(finalReply, rawPassword);
+      }
+
+      const missingFields: string[] = [];
+      if (!cleanUsername || cleanUsername.length < 2) {
+        missingFields.push('اسم المستخدم (username)');
+      }
+      if (!rawPassword || rawPassword.length < 4) {
+        missingFields.push('كلمة المرور (4 خانات على الأقل)');
+      }
+
+      if (missingFields.length > 0) {
+        finalReply = toEnglishDigits(
+          `أبشر يا ${user.displayName}، لتجهيز طلب إنشاء المستخدم الجديد يرجى تزويدي بالبيانات الناقصة التالية:\n- ${missingFields.join('\n- ')}`
+        );
+      } else if (rawEmail && !cleanEmail) {
+        finalReply = `صيغة البريد الإلكتروني (${rawEmail}) غير صالحة، يرجى كتابتها بشكل صحيح أو تركها فارغة.`;
+      } else {
+        const escapedUsername = cleanUsername.replace(/[%_\\]/g, '\\$&');
+        const { data: dupRows } = await supabaseAdmin
+          .from('app_users')
+          .select('id, username')
+          .ilike('username', escapedUsername);
+        const duplicateUser = (dupRows || []).find(
+          (r) => String(r.username || '').trim().toLowerCase() === cleanUsername.toLowerCase()
+        );
+
+        if (duplicateUser) {
+          finalReply = toEnglishDigits(
+            `اسم المستخدم @${duplicateUser.username} مسجل مسبقاً في النظام، يرجى اختيار اسم مستخدم آخر.`
+          );
+        } else {
+          const passwordHash = await bcrypt.hash(rawPassword, 10);
+          const { role: normalizedRole, permissions: cleanPerms, jobTitleAr } =
+            normalizeNewUserRoleAndPermissions(rawPayload.role, rawPayload.permissions);
+          const nameAr = String(rawPayload.name_ar || cleanUsername).trim() || cleanUsername;
+          const nameEn =
+            String(rawPayload.name_en || nameAr || cleanUsername).trim() || cleanUsername;
+          const jobTitle = String(rawPayload.job_title || jobTitleAr).trim() || jobTitleAr;
+
+          const safeSummary = toEnglishDigits(
+            `إنشاء مستخدم جديد: ${nameAr} (@${cleanUsername}) — الدور: ${normalizedRole}`
+          );
+
+          const sanitizedPayload: Record<string, unknown> = {
+            username: cleanUsername,
+            password_hash: passwordHash,
+            password_masked: '••••••',
+            name_ar: nameAr,
+            name_en: nameEn,
+            email: cleanEmail,
+            role: normalizedRole,
+            job_title: jobTitle,
+            permissions: cleanPerms,
+            summary_ar: safeSummary,
+            estimated_amount_sar: 0,
+            quantity: 1,
+            source_channel: channel,
+          };
+
+          const { data: pendingRow, error: insertActErr } = await supabaseAdmin
+            .from('telegram_pending_actions')
+            .insert({
+              chat_id: user.telegramChatId ?? 0,
+              executor_name: user.displayName,
+              executor_role: user.role,
+              action_type: 'create_user',
+              payload: sanitizedPayload,
+              status: 'pending',
+            })
+            .select('*')
+            .single();
+
+          if (insertActErr || !pendingRow) {
+            finalReply = `⚠️ تعذر تسجيل طلب إنشاء المستخدم بانتظار الاعتماد: ${insertActErr?.message || 'خطأ غير متوقع'}`;
+          } else {
+            createdActionRecord = sanitizePendingActionForClient(
+              pendingRow as PendingActionRecord
+            );
+            pendingActionId = (pendingRow as PendingActionRecord).id;
+            actionStatus = 'pending';
+            const cardDetails = toEnglishDigits(
+              `تم تجهيز طلب إنشاء المستخدم الجديد للمراجعة قبل الاعتماد:\n• **الاسم:** ${nameAr}\n• **اسم المستخدم:** @${cleanUsername}\n• **الدور:** ${normalizedRole} (${jobTitle})${
+                cleanEmail ? `\n• **البريد الإلكتروني:** ${cleanEmail}` : ''
+              }\n• **الصلاحيات:** ${cleanPerms.join(', ')}\n• **كلمة المرور:** ••••••`
+            );
+            finalReply = buildPendingApprovalSummary(
+              {
+                action_type: 'create_user',
+                summary_ar: safeSummary,
+                estimated_amount_sar: 0,
+                quantity: 1,
+                payload: sanitizedPayload,
+              },
+              cardDetails
+            );
+          }
+        }
+      }
     } else {
       const estAmount = Number(proposed.estimated_amount_sar || 0);
       const estQty = Number(proposed.quantity || 0);
@@ -1965,8 +2666,10 @@ export async function runZahiAgentTurn(params: {
       if (insertActErr || !pendingRow) {
         finalReply += `\n\n⚠️ تعذر تسجيل الإجراء بانتظار الاعتماد: ${insertActErr?.message || 'خطأ غير متوقع'}`;
       } else {
-        createdActionRecord = pendingRow as PendingActionRecord;
-        pendingActionId = createdActionRecord.id;
+        createdActionRecord = sanitizePendingActionForClient(
+          pendingRow as PendingActionRecord
+        );
+        pendingActionId = (pendingRow as PendingActionRecord).id;
         actionStatus = 'pending';
         finalReply = buildPendingApprovalSummary(proposed, finalReply);
       }
@@ -2057,9 +2760,22 @@ export async function handlePendingActionDecision(params: {
   }
 
   if (decision === 'cancel') {
+    const cleanCancelledPayload =
+      pendingAction.payload && typeof pendingAction.payload === 'object'
+        ? { ...pendingAction.payload }
+        : null;
+    if (cleanCancelledPayload) {
+      delete cleanCancelledPayload.password;
+      delete cleanCancelledPayload.password_hash;
+    }
+
     await supabaseAdmin
       .from('telegram_pending_actions')
-      .update({ status: 'cancelled' })
+      .update(
+        cleanCancelledPayload
+          ? { status: 'cancelled', payload: cleanCancelledPayload }
+          : { status: 'cancelled' }
+      )
       .eq('id', actionId);
 
     await supabaseAdmin
@@ -2090,7 +2806,17 @@ export async function handlePendingActionDecision(params: {
     };
   }
 
-  const result = await executePendingActionViaRpc(supabaseAdmin, pendingAction, executor);
+  const result = await executePendingActionViaRpc(
+    supabaseAdmin,
+    {
+      ...pendingAction,
+      payload: {
+        ...(pendingAction.payload || {}),
+        source_channel: channel,
+      },
+    },
+    executor
+  );
 
   await saveAgentMessageRow(supabaseAdmin, {
     userId: executor.id,
@@ -2108,6 +2834,7 @@ export async function handlePendingActionDecision(params: {
     revalidatePath('/inventory');
     revalidatePath('/suppliers');
     revalidatePath('/office-360');
+    revalidatePath('/communications');
   } catch {
     // safe in webhook context
   }

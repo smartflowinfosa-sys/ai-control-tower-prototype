@@ -240,75 +240,123 @@ export function formatRiyadhTimestamp(iso: string | null | undefined): string | 
 }
 
 /**
- * Extracts explicit YYYY-MM-DD / DD/MM / Arabic or English month dates and relative date words
- * (اليوم، أمس، بكرة، T+2) from a user query in English numerals.
+ * Extracts explicit YYYY-MM-DD / DD/MM / Arabic or English month dates, day-of-month
+ * references (e.g. "اليوم 13", "يوم 13"), and relative words (أمس، بكرة، اليوم).
  */
-export function extractRequestedConsumptionDates(
+export function extractRequestedConsumptionDatesWithMeta(
   prompt: string,
   riyadhCtx: RiyadhDateContext
-): string[] {
+): { allDates: string[]; explicitDates: string[] } {
   const clean = toEnglishDigits(prompt || '').toLowerCase();
-  const [defaultYearStr] = riyadhCtx.todayRiyadh.split('-');
+  const [defaultYearStr, defaultMonthStr] = riyadhCtx.todayRiyadh.split('-');
   const defaultYear = Number(defaultYearStr) || 2026;
-  const dates = new Set<string>();
+  const defaultMonth = Number(defaultMonthStr) || 1;
+  const allDates = new Set<string>();
+  const explicitDates = new Set<string>();
 
-  // Always include Riyadh today and T+2 operational target date for baseline accuracy
-  dates.add(riyadhCtx.todayRiyadh);
-  dates.add(riyadhCtx.operationalTargetDate);
-
-  const pushValidYmd = (y: number, m: number, d: number) => {
+  const pushValidYmd = (y: number, m: number, d: number, isExplicit = true) => {
     if (y < 2024 || y > 2035 || m < 1 || m > 12 || d < 1 || d > 31) return;
+    const probe = new Date(Date.UTC(y, m - 1, d));
+    if (
+      probe.getUTCFullYear() !== y ||
+      probe.getUTCMonth() + 1 !== m ||
+      probe.getUTCDate() !== d
+    ) {
+      return;
+    }
     const ymd = `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-    dates.add(ymd);
+    allDates.add(ymd);
+    if (isExplicit) {
+      explicitDates.add(ymd);
+    }
   };
 
   // 1. YYYY-MM-DD
   for (const m of clean.matchAll(/\b(20\d{2})[-/](\d{1,2})[-/](\d{1,2})\b/g)) {
-    pushValidYmd(Number(m[1]), Number(m[2]), Number(m[3]));
+    pushValidYmd(Number(m[1]), Number(m[2]), Number(m[3]), true);
   }
 
   // 2. DD/MM/YYYY or D/M/YYYY
   for (const m of clean.matchAll(/\b(\d{1,2})[-/](\d{1,2})[-/](20\d{2})\b/g)) {
-    pushValidYmd(Number(m[3]), Number(m[2]), Number(m[1]));
+    pushValidYmd(Number(m[3]), Number(m[2]), Number(m[1]), true);
   }
 
   // 3. Short DD/MM (avoid matching if already part of 20xx year)
   for (const m of clean.matchAll(/(?:^|[^\d-])(\d{1,2})\/(\d{1,2})(?!\/\d)(?!\d)/g)) {
-    pushValidYmd(defaultYear, Number(m[2]), Number(m[1]));
+    pushValidYmd(defaultYear, Number(m[2]), Number(m[1]), true);
   }
 
-  // 4. Day + MonthName (+ optional Year): "11 ديسمبر", "11 ديسمبر 2026", "11 dec"
+  // 4. Day + MonthName (+ optional Year): "13 ديسمبر", "13 ديسمبر 2026", "13 dec"
   const monthKeys = Object.keys(MONTH_NAME_TO_NUM).join('|');
   const dayFirstRe = new RegExp(`(\\d{1,2})\\s+(${monthKeys})(?:\\s+(20\\d{2}))?`, 'gi');
   for (const m of clean.matchAll(dayFirstRe)) {
     const mon = MONTH_NAME_TO_NUM[m[2].toLowerCase()];
     if (mon) {
-      pushValidYmd(m[3] ? Number(m[3]) : defaultYear, mon, Number(m[1]));
+      pushValidYmd(m[3] ? Number(m[3]) : defaultYear, mon, Number(m[1]), true);
     }
   }
 
-  // 5. MonthName + Day (+ optional Year): "Dec 11", "December 11 2026"
+  // 5. MonthName + Day (+ optional Year): "Dec 13", "December 13 2026"
   const monthFirstRe = new RegExp(`(${monthKeys})\\s+(\\d{1,2})(?:,?\\s+(20\\d{2}))?`, 'gi');
   for (const m of clean.matchAll(monthFirstRe)) {
     const mon = MONTH_NAME_TO_NUM[m[1].toLowerCase()];
     if (mon) {
-      pushValidYmd(m[3] ? Number(m[3]) : defaultYear, mon, Number(m[2]));
+      pushValidYmd(m[3] ? Number(m[3]) : defaultYear, mon, Number(m[2]), true);
     }
   }
 
-  // 6. Relative Arabic / English references
-  if (/(?:أمس|امس|البارح|البارحة|yesterday)/i.test(clean)) {
-    dates.add(riyadhCtx.yesterdayRiyadh);
+  // 6. Arabic day-of-current-month phrases: "اليوم 13", "يوم 13", "تاريخ 13", "13 الشهر"
+  for (const m of clean.matchAll(/(?:^|\s)(?:اليوم|يوم|تاريخ)\s+(\d{1,2})(?=\s|$|[؟?!،.])/gi)) {
+    pushValidYmd(defaultYear, defaultMonth, Number(m[1]), true);
   }
-  if (/(?:بكرة|بكره|غدا|غداً|tomorrow)/i.test(clean)) {
-    dates.add(riyadhCtx.tomorrowRiyadh);
+  for (const m of clean.matchAll(/(?:^|\s)(\d{1,2})\s+(?:الشهر|من\s+الشهر)(?=\s|$|[؟?!،.])/gi)) {
+    pushValidYmd(defaultYear, defaultMonth, Number(m[1]), true);
   }
 
-  return Array.from(dates).sort().reverse();
+  // 7. Relative Arabic / English references
+  if (/(?:أمس|امس|البارح|البارحة|yesterday)/i.test(clean)) {
+    allDates.add(riyadhCtx.yesterdayRiyadh);
+    explicitDates.add(riyadhCtx.yesterdayRiyadh);
+  }
+  if (/(?:بكرة|بكره|غدا|غداً|tomorrow)/i.test(clean)) {
+    allDates.add(riyadhCtx.tomorrowRiyadh);
+    explicitDates.add(riyadhCtx.tomorrowRiyadh);
+  }
+  if (/(?:^|\s)(?:اليوم|today)(?=\s|$|[؟?!،.])/i.test(clean)) {
+    allDates.add(riyadhCtx.todayRiyadh);
+    explicitDates.add(riyadhCtx.todayRiyadh);
+  }
+
+  // Always include Riyadh today and T+2 operational target date for baseline accuracy
+  allDates.add(riyadhCtx.todayRiyadh);
+  allDates.add(riyadhCtx.operationalTargetDate);
+
+  const sortedAll = Array.from(allDates).sort().reverse();
+  const sortedExplicit = Array.from(explicitDates).sort().reverse();
+  return { allDates: sortedAll, explicitDates: sortedExplicit };
+}
+
+export function extractRequestedConsumptionDates(
+  prompt: string,
+  riyadhCtx: RiyadhDateContext
+): string[] {
+  return extractRequestedConsumptionDatesWithMeta(prompt, riyadhCtx).allDates;
 }
 
 /**
- * Prevents false-positive mutating action triggers on analytical or interrogative prompts.
+ * Detects refresh/re-check/status queries that must re-query live Supabase data
+ * immediately and NEVER trigger mutating action parsers or errors.
+ */
+export function isRefreshOrRequeryPrompt(prompt: string): boolean {
+  const clean = toEnglishDigits(prompt || '').trim().toLowerCase();
+  if (!clean) return false;
+  return /(?:^|\s)(?:حدّث\s+معلوماتك|حدث\s+معلوماتك|حدّث\s+بياناتك|حدث\s+بياناتك|حدّث\s+البيانات|حدث\s+البيانات|تحديث\s+(?:المعلومات|البيانات)|شيك\s+مرة\s+ثانية|شيّك\s+مرة\s+ثانية|تأكد\s+من\s+النظام|تاكد\s+من\s+النظام|اعرض\s+البيانات\s+المحدثة|جدد\s+معلوماتك|أعد\s+الفحص|اعد\s+الفحص|اقرأ\s+من\s+جديد|اعطني\s+آخر\s+تحديث|آخر\s+تحديث|refresh|recheck|reload)(?:\s|$|[؟?!،.])/i.test(
+    clean
+  );
+}
+
+/**
+ * Prevents false-positive mutating action triggers on analytical, refresh, or interrogative prompts.
  */
 export function shouldAllowActionParser(prompt: string, hasAttachment = false): boolean {
   const clean = toEnglishDigits(prompt || '').trim().toLowerCase();
@@ -316,13 +364,13 @@ export function shouldAllowActionParser(prompt: string, hasAttachment = false): 
     return false;
   }
 
-  // Corrections/lessons must never trigger accidental DB mutations
-  if (clean && detectAdminCorrectionIntent(clean)) {
+  // Corrections/lessons and refresh/re-query prompts must NEVER trigger mutating actions
+  if (clean && (detectAdminCorrectionIntent(clean) || isRefreshOrRequeryPrompt(clean))) {
     return false;
   }
 
   const hasExplicitCommandVerb =
-    /(?:^|\s)(?:نفذ|نفّذ|أنشئ|انشئ|سوّي|سوّ|سو|اعمل|أصدر|اصدر|أضف|اضف|زود|زوّد|اخصم|احسم|عدل|عدّل|حول|حوّل|انقل|سجل|سجّل|وثّق|وثق|سدد|سدّد|جدول|ارفع\s+أمر|نبي\s+نطلب|ابي\s+اطلب|أبي\s+أطلب|أطلب|اطلب|فعّل|فعل\s+الصنف|تفعيل\s+وإظهار|أظهر|اظهر|اسند|أسند|كلّف|كلف|تعديل\s+مخزون|نقل\s+مخزون|إضافة\s+مخزون|خصم\s+مخزون|إنشاء\s+أمر\s+شراء|إنشاء\s+مهمة|توثيق\s+دفعة|create\s+po|create\s+purchase\s+order|create\s+task|adjust\s+stock|add\s+stock|deduct\s+stock|transfer\s+stock|record\s+payment)(?:\s|$|[؟?!،.:])/i.test(
+    /(?:^|\s)(?:نفذ|نفّذ|أنشئ|انشئ|سوّي|سوّ|سو|اعمل|أصدر|اصدر|أضف|اضف|زود|زوّد|اخصم|احسم|عدل|عدّل|حول|حوّل|انقل|سجل|سجّل|وثّق|وثق|سدد|سدّد|جدول|ارفع\s+أمر|نبي\s+نطلب|ابي\s+اطلب|أبي\s+أطلب|أطلب|اطلب|فعّل|فعل\s+الصنف|تفعيل\s+وإظهار|أظهر|اظهر|اسند|أسند|كلّف|كلف|تعديل\s+مخزون|نقل\s+مخزون|إضافة\s+مخزون|خصم\s+مخزون|إنشاء\s+أمر\s+شراء|إنشاء\s+مهمة|إنشاء\s+مستخدم|انشاء\s+مستخدم|إضافة\s+مستخدم|اضافة\s+مستخدم|حساب\s+مستخدم|حساب\s+جديد|توثيق\s+دفعة|create\s+po|create\s+purchase\s+order|create\s+task|create\s+user|add\s+user|adjust\s+stock|add\s+stock|deduct\s+stock|transfer\s+stock|record\s+payment)(?:\s|$|[؟?!،.:])/i.test(
       clean
     );
 

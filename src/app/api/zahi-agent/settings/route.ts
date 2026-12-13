@@ -3,7 +3,12 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { isAdminRole, normalizePermissions } from '@/lib/permissions';
-import { normalizeAutonomyLevel, type ZahiAgentSettingsRecord } from '@/lib/zahiAgentTypes';
+import {
+  normalizeAutonomyLevel,
+  sanitizePendingActionForClient,
+  type PendingActionRecord,
+  type ZahiAgentSettingsRecord,
+} from '@/lib/zahiAgentTypes';
 import { toEnglishDigits } from '@/lib/telegramLinking';
 
 const DEFAULT_SETTINGS: ZahiAgentSettingsRecord = {
@@ -81,7 +86,10 @@ export async function GET() {
     return NextResponse.json({
       success: true,
       settings: sanitizeSettingsRow(resolvedSettings as Record<string, unknown> | null),
-      latestAction: Array.isArray(latestActions) && latestActions.length > 0 ? latestActions[0] : null,
+      latestAction:
+        Array.isArray(latestActions) && latestActions.length > 0
+          ? sanitizePendingActionForClient(latestActions[0] as PendingActionRecord)
+          : null,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'تعذر تحميل إعدادات الوكيل';
@@ -193,7 +201,10 @@ export async function PATCH(req: Request) {
     return NextResponse.json({
       success: true,
       settings: sanitizeSettingsRow(savedRow as Record<string, unknown>),
-      latestAction: Array.isArray(latestActions) && latestActions.length > 0 ? latestActions[0] : null,
+      latestAction:
+        Array.isArray(latestActions) && latestActions.length > 0
+          ? sanitizePendingActionForClient(latestActions[0] as PendingActionRecord)
+          : null,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'تعذر تحديث إعدادات الوكيل';
