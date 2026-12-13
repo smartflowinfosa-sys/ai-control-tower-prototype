@@ -17,6 +17,7 @@ import {
 import { TrendingUp, PieChart as PieIcon, Database, AlertCircle } from 'lucide-react';
 import { useLanguage } from '@/components/common/LanguageContext';
 import { compareItemCodes } from '@/constants/inventoryCodes';
+import { computeInventoryStockHealth } from '@/lib/inventoryHealth';
 import type {
   DashboardInventoryRow,
   DashboardConsumptionRow,
@@ -253,61 +254,40 @@ export default function ControlTowerCharts({
     };
   }, [activeConsumptionHistory, period, selectedItemCode]);
 
-  // 2. Stock Health & Readiness Categorization (only items with reorder_level > 0)
+  // 2. Stock Health & Readiness Categorization (unified formula across Dashboard & Inventory)
   const stockHealth = useMemo(() => {
-    const safeItems: DashboardInventoryRow[] = [];
-    const warningItems: DashboardInventoryRow[] = [];
-    const shortageItems: DashboardInventoryRow[] = [];
-
-    for (const item of sortedInventoryOptions) {
-      const reorder = item.reorder_level !== null && item.reorder_level !== undefined
-        ? Number(item.reorder_level)
-        : 0;
-      if (!Number.isFinite(reorder) || reorder <= 0) continue;
-
-      const stock = Number(item.current_stock ?? 0);
-      if (stock <= reorder) {
-        shortageItems.push(item);
-      } else if (stock <= reorder * 1.2) {
-        warningItems.push(item);
-      } else {
-        safeItems.push(item);
-      }
-    }
-
-    const totalTracked = safeItems.length + warningItems.length + shortageItems.length;
-    const readinessPct = totalTracked > 0 ? Math.round((safeItems.length / totalTracked) * 100) : 100;
+    const computed = computeInventoryStockHealth(sortedInventoryOptions);
 
     const tiers = [
       {
         key: 'safe',
         nameAr: 'آمن ومستقر',
         nameEn: 'Safe & Stable',
-        value: safeItems.length,
+        value: computed.safe,
         color: '#10b981',
       },
       {
         key: 'warning',
         nameAr: 'يقترب من حد الطلب',
         nameEn: 'Approaching Reorder',
-        value: warningItems.length,
+        value: computed.approaching,
         color: '#f59e0b',
       },
       {
         key: 'shortage',
         nameAr: 'تحت حد الطلب (نواقص)',
         nameEn: 'Below Reorder (Shortage)',
-        value: shortageItems.length,
+        value: computed.belowMin,
         color: '#ef4444',
       },
     ];
 
     return {
       tiers,
-      totalTracked,
-      readinessPct,
-      shortageItems,
-      warningItems,
+      totalTracked: computed.totalTracked,
+      readinessPct: computed.readinessPercent,
+      shortageItems: computed.belowMinItems,
+      warningItems: computed.approachingItems,
     };
   }, [sortedInventoryOptions]);
 

@@ -24,9 +24,16 @@ import {
   type ZahiAgentSettingsRecord,
 } from '@/lib/zahiAgentTypes';
 import {
+  compareItemCodesNumeric,
+  formatItemizedConsumptionMarkdown,
+  getItemizedConsumptionForDate,
+  getItemizedConsumptionForDates,
+  type DateConsumptionBundle,
+  type ItemizedConsumptionEntry,
+} from '@/lib/consumptionEngine';
+import {
   detectAdminCorrectionIntent,
   extractConciseRuleFallback,
-  extractRequestedConsumptionDates,
   extractRequestedConsumptionDatesWithMeta,
   formatRiyadhTimestamp,
   getRiyadhDateContext,
@@ -39,6 +46,12 @@ import {
   type RiyadhDateContext,
 } from '@/lib/zahiAgentLearning';
 
+export {
+  getItemizedConsumptionForDate,
+  getItemizedConsumptionForDates,
+  type DateConsumptionBundle,
+  type ItemizedConsumptionEntry,
+} from '@/lib/consumptionEngine';
 export {
   detectAdminCorrectionIntent,
   extractConciseRuleFallback,
@@ -96,15 +109,6 @@ const CLOSED_PO_STATUSES = new Set([
   'archived',
   'cancelled',
 ]);
-
-function compareItemCodesNumeric(a: string, b: string): number {
-  const numA = parseInt(a.replace(/\D/g, ''), 10);
-  const numB = parseInt(b.replace(/\D/g, ''), 10);
-  if (Number.isFinite(numA) && Number.isFinite(numB) && numA !== numB) {
-    return numA - numB;
-  }
-  return a.localeCompare(b);
-}
 
 type CanonicalNewUserRole = 'admin' | 'SUPERADMIN' | 'FINANCE' | 'inventory' | 'STAFF';
 
@@ -454,15 +458,27 @@ export async function buildRbacLiveContext(
       combinedDatePrompt,
       riyadhCtx
     );
-    const requestedDates = combinedDateMeta.allDates.slice(0, 10);
     const explicitDateSet = new Set(combinedDateMeta.explicitDates);
+
+    // Pre-compute explicit dates + todayRiyadh + yesterdayRiyadh + operational T+2 date
+    const prioritizedDates: string[] = [];
+    const pushUniqueDate = (d: string) => {
+      if (d && !prioritizedDates.includes(d)) prioritizedDates.push(d);
+    };
+    for (const d of combinedDateMeta.explicitDates) pushUniqueDate(d);
+    pushUniqueDate(riyadhCtx.todayRiyadh);
+    pushUniqueDate(riyadhCtx.yesterdayRiyadh);
+    pushUniqueDate(riyadhCtx.operationalTargetDate);
+    for (const d of combinedDateMeta.allDates) pushUniqueDate(d);
+
+    const requestedDates = prioritizedDates.slice(0, 10);
 
     const [
       { data: items },
       { data: logs },
-      { data: requestedHistRows },
       { data: recentHistRows },
       { data: deductionLogs },
+      itemizedBundlesMap,
     ] = await Promise.all([
       supabaseAdmin
         .from('inventory_items')
@@ -478,11 +494,6 @@ export async function buildRbacLiveContext(
       supabaseAdmin
         .from('inventory_consumption_history')
         .select('item_code, target_date, balance_before, quantity_consumed, balance_after, created_at')
-        .in('target_date', requestedDates)
-        .order('target_date', { ascending: false }),
-      supabaseAdmin
-        .from('inventory_consumption_history')
-        .select('item_code, target_date, balance_before, quantity_consumed, balance_after, created_at')
         .order('target_date', { ascending: false })
         .limit(180),
       supabaseAdmin
@@ -490,6 +501,7 @@ export async function buildRbacLiveContext(
         .select('target_date, status, executed_at, executed_by_system')
         .order('target_date', { ascending: false })
         .limit(10),
+      getItemizedConsumptionForDates(requestedDates, user.isAdmin, supabaseAdmin),
     ]);
 
     const rawItems = Array.isArray(items) ? items : [];
@@ -500,11 +512,6 @@ export async function buildRbacLiveContext(
         .filter(Boolean)
     );
     const activeItems = rawItems.filter((it) => it.is_admin_only !== true);
-    const activeCodeList = activeItems
-      .map((it) => String(it.item_code || '').trim().toUpperCase())
-      .filter(Boolean)
-      .sort(compareItemCodesNumeric);
-    const activeCodeSet = new Set(activeCodeList);
 
     const recentLogs = (Array.isArray(logs) ? logs : []).filter(
       (log) =>
@@ -527,112 +534,6 @@ export async function buildRbacLiveContext(
       return reorder > 0 && stock > reorder && stock <= reorder * 1.2;
     });
 
-    const itemNameMap = new Map<string, string>(
-      rawItems.map((it) => [
-        String(it.item_code || '').trim().toUpperCase(),
-        String(it.item_name_ar || it.item_code || ''),
-      ])
-    );
-
-    const combinedHistMap = new Map<string, Record<string, unknown>>();
-    for (const row of [
-      ...(Array.isArray(requestedHistRows) ? requestedHistRows : []),
-      ...(Array.isArray(recentHistRows) ? recentHistRows : []),
-    ]) {
-      const code = String(row.item_code || '').trim().toUpperCase();
-      const td = String(row.target_date || '').trim().slice(0, 10);
-      if (!code || !td || hiddenAdminCodes.has(code)) continue;
-      const key = `${td}__${code}`;
-      if (!combinedHistMap.has(key)) {
-        combinedHistMap.set(key, {
-          item_code: code,
-          item_name_ar: itemNameMap.get(code) || code,
-          target_date: td,
-          quantity_consumed: Number(row.quantity_consumed ?? 0) || 0,
-          balance_before: Number(row.balance_before ?? 0) || 0,
-          balance_after: Number(row.balance_after ?? 0) || 0,
-        });
-      }
-    }
-
-    const rowsByTargetDate = new Map<string, Array<Record<string, unknown>>>();
-    for (const row of combinedHistMap.values()) {
-      const td = String(row.target_date);
-      const bucket = rowsByTargetDate.get(td) || [];
-      bucket.push(row);
-      rowsByTargetDate.set(td, bucket);
-    }
-
-    // Identify dates that lack scheduled history rows (or have 0 totals / missing active items)
-    // so we calculate exact live consumption on-the-fly from techrar_packaging_report + techrar_boq + bom_packaging.
-    const liveFallbackDates = requestedDates.filter((dateStr) => {
-      const dateRows = rowsByTargetDate.get(dateStr) || [];
-      if (dateRows.length === 0) return true;
-      const histTotal = dateRows.reduce((s, r) => s + Number(r.quantity_consumed || 0), 0);
-      if (histTotal === 0) return true;
-      const recordedCodes = new Set(dateRows.map((r) => String(r.item_code || '').toUpperCase()));
-      return activeCodeList.some((c) => !recordedCodes.has(c));
-    });
-
-    const pkgOrdersCountByDate = new Map<string, number>();
-    const cutleryCountByDate = new Map<string, number>();
-    const boqMealsByDate = new Map<string, number>();
-    const boqByItemAndDate = new Map<string, number>();
-
-    if (liveFallbackDates.length > 0) {
-      const [{ data: livePkgRows }, { data: liveBoqRows }, { data: bomRows }] = await Promise.all([
-        supabaseAdmin
-          .from('techrar_packaging_report')
-          .select('report_date, package_name')
-          .in('report_date', liveFallbackDates)
-          .limit(10000),
-        supabaseAdmin
-          .from('techrar_boq')
-          .select('report_date, product_id, quantity')
-          .in('report_date', liveFallbackDates)
-          .limit(10000),
-        supabaseAdmin
-          .from('bom_packaging')
-          .select('inventory_item_code, meal_code, quantity_used'),
-      ]);
-
-      for (const row of livePkgRows || []) {
-        const d = String(row.report_date || '').trim().slice(0, 10);
-        if (!d) continue;
-        pkgOrdersCountByDate.set(d, (pkgOrdersCountByDate.get(d) || 0) + 1);
-        const pkgName = String(row.package_name || '').trim();
-        const cutleryAdd = pkgName.includes('غداء') ? 1 : 2;
-        cutleryCountByDate.set(d, (cutleryCountByDate.get(d) || 0) + cutleryAdd);
-      }
-
-      const bomLookup = new Map<string, number>();
-      for (const bom of bomRows || []) {
-        const invCode = String(bom.inventory_item_code || '').trim().toUpperCase();
-        const mealCode = String(bom.meal_code || '').trim();
-        const qtyUsed = Number(bom.quantity_used || 0);
-        if (!invCode || !mealCode || !Number.isFinite(qtyUsed) || qtyUsed <= 0) continue;
-        const k = `${invCode}__${mealCode}`;
-        bomLookup.set(k, (bomLookup.get(k) || 0) + qtyUsed);
-      }
-
-      for (const boq of liveBoqRows || []) {
-        const d = String(boq.report_date || '').trim().slice(0, 10);
-        const pid = String(boq.product_id || '').trim();
-        const boqQty = Number(boq.quantity || 0);
-        if (!d || !pid || !Number.isFinite(boqQty) || boqQty <= 0) continue;
-        boqMealsByDate.set(d, (boqMealsByDate.get(d) || 0) + boqQty);
-
-        for (const code of activeCodeList) {
-          if (code === 'P7' || code === 'P8' || code === 'P12') continue;
-          const used = bomLookup.get(`${code}__${pid}`);
-          if (used && used > 0) {
-            const sumKey = `${code}__${d}`;
-            boqByItemAndDate.set(sumKey, (boqByItemAndDate.get(sumKey) || 0) + boqQty * used);
-          }
-        }
-      }
-    }
-
     const formattedDeductionRuns = (Array.isArray(deductionLogs) ? deductionLogs : []).map((d) => ({
       target_date: String(d.target_date || '').slice(0, 10),
       status: String(d.status || ''),
@@ -648,111 +549,96 @@ export async function buildRbacLiveContext(
       ) || null;
 
     const requestedDatesSummary = requestedDates.map((dateStr) => {
-      const dateRows = rowsByTargetDate.get(dateStr) || [];
-      const histTotal = Math.round(
-        dateRows.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
-      );
-      const bagsCount = pkgOrdersCountByDate.get(dateStr) || 0;
-      const cutleryCount = cutleryCountByDate.get(dateStr) || 0;
-      const boqMealsCount = Math.round(boqMealsByDate.get(dateStr) || 0);
-
-      const computeLiveItemQty = (code: string): number => {
-        if (code === 'P8' || code === 'P12') return bagsCount;
-        if (code === 'P7') return cutleryCount;
-        const raw = boqByItemAndDate.get(`${code}__${dateStr}`) || 0;
-        return Math.round(raw * 100) / 100;
+      const bundle = itemizedBundlesMap.get(dateStr) || {
+        target_date: dateStr,
+        total_units_consumed: 0,
+        has_records: false,
+        packaging_orders_count: 0,
+        boq_total_meals: 0,
+        primary_source: 'لا توجد بيانات' as const,
+        items: [],
       };
 
-      const liveItemsAll = activeCodeList.map((code) => ({
-        item_code: code,
-        item_name_ar: itemNameMap.get(code) || code,
-        target_date: dateStr,
-        quantity_consumed: computeLiveItemQty(code),
-        source: 'live_boq_packaging',
-      }));
-      const liveTotal = Math.round(
-        liveItemsAll.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
-      );
-
-      let finalItems = [...dateRows];
-      let dataSource: 'scheduled_deduction_log' | 'live_boq_packaging' | 'mixed_log_and_live' | 'no_data' =
-        'no_data';
-
-      if (dateRows.length > 0 && (histTotal > 0 || (liveTotal === 0 && bagsCount === 0 && boqMealsCount === 0))) {
-        dataSource = 'scheduled_deduction_log';
-        const existingCodes = new Set(dateRows.map((r) => String(r.item_code || '').toUpperCase()));
-        for (const liveItem of liveItemsAll) {
-          if (!existingCodes.has(liveItem.item_code) && liveItem.quantity_consumed > 0) {
-            finalItems.push(liveItem);
-            dataSource = 'mixed_log_and_live';
-          }
-        }
-      } else if (liveTotal > 0 || bagsCount > 0 || boqMealsCount > 0) {
-        dataSource = 'live_boq_packaging';
-        finalItems = liveItemsAll;
-      }
-
-      finalItems.sort((a, b) =>
-        compareItemCodesNumeric(String(a.item_code || ''), String(b.item_code || ''))
-      );
-
-      const totalUnits = Math.round(
-        finalItems.reduce((sum, r) => sum + Number(r.quantity_consumed || 0), 0)
-      );
-      const nonZeroItems = finalItems.filter((r) => Number(r.quantity_consumed || 0) > 0);
-      const hasRecords =
-        dataSource === 'live_boq_packaging' ||
-        dataSource === 'scheduled_deduction_log' ||
-        dataSource === 'mixed_log_and_live';
-
-      const sourceLabelAr =
-        dataSource === 'live_boq_packaging'
-          ? 'حساب مباشر حي من تقارير التغليف و BOQ (techrar_packaging_report + techrar_boq + bom_packaging)'
-          : dataSource === 'mixed_log_and_live'
-          ? 'سجل الخصم اليومي المجدول (inventory_consumption_history) مكمّل بالحساب الحي للأصناف المفعلة حديثاً'
-          : dataSource === 'scheduled_deduction_log'
-          ? 'سجل الخصم اليومي المجدول (inventory_consumption_history)'
-          : 'لا توجد بيانات خصم أو تقارير BOQ/تغليف مسجلة لهذا التاريخ';
-
       let clarificationAr = '';
-      if (dataSource === 'live_boq_packaging') {
-        clarificationAr = `تنبيه المصدر: لم يُدرج تاريخ target_date=${dateStr} في inventory_consumption_history بعد، لذا تم احتساب الأرقام حياً الآن من تقارير techrar_packaging_report (${bagsCount} طلب) و techrar_boq (${boqMealsCount} وجبة) مع جدول bom_packaging.`;
-      } else if (dataSource === 'no_data') {
-        clarificationAr = `لا توجد سجلات استهلاك في inventory_consumption_history ولا بيانات في techrar_packaging_report أو techrar_boq لتاريخ target_date=${dateStr} حتى الآن.`;
+      if (bundle.total_units_consumed === 0) {
+        clarificationAr = `لا توجد طلبات أو استهلاك مسجل ليوم ${dateStr} (الكمية 0).`;
+      } else if (bundle.primary_source === 'حساب مباشر من فواتير تكرار') {
+        clarificationAr = `تم الحساب حياً مباشرة من تقارير تكرار (techrar_packaging_report + techrar_boq + bom_packaging) لتاريخ target_date=${dateStr} لأن سجل الخصم اليومي المجدول لم يُدرج بعد.`;
       } else if (dateStr === riyadhCtx.todayRiyadh && ranTodayRun) {
-        clarificationAr = `سجل ${dateStr} يمثل استهلاك يوم التسليم ${dateStr} من سجل الخصم المجدول. أما تشغيل الخصم اليومي الذي نُفذ صباح اليوم بتوقيت الرياض فكان لتاريخ T+2 (${ranTodayRun.target_date}).`;
-      } else if (dateStr === riyadhCtx.operationalTargetDate) {
-        clarificationAr = `هذا السجل يخص يوم التسليم المستهدف T+2 (${dateStr}) المرتبط بدورة تحضير اليوم (${riyadhCtx.todayRiyadh}).`;
+        clarificationAr = `سجل ${dateStr} من سجل الخصم المجدول، بينما تشغيل الخصم الصباحي اليوم كان لتاريخ T+2 (${ranTodayRun.target_date}).`;
       }
+
+      const itemsFormatted = bundle.items.map((it) => ({
+        item_code: it.item_code,
+        item_name_ar: it.item_name_ar,
+        consumed_quantity: it.consumed_quantity,
+        quantity_consumed: it.consumed_quantity,
+        current_stock: it.current_stock,
+        main_stock: it.main_stock,
+        production_stock: it.production_stock,
+        data_source: it.data_source,
+      }));
 
       return {
         target_date: dateStr,
         is_explicitly_requested: explicitDateSet.has(dateStr),
         is_today_riyadh: dateStr === riyadhCtx.todayRiyadh,
+        is_yesterday_riyadh: dateStr === riyadhCtx.yesterdayRiyadh,
         is_operational_t_plus_2: dateStr === riyadhCtx.operationalTargetDate,
-        has_records: hasRecords,
-        data_source: dataSource,
-        source_label_ar: sourceLabelAr,
-        packaging_orders_count: bagsCount > 0 ? bagsCount : undefined,
-        boq_total_meals: boqMealsCount > 0 ? boqMealsCount : undefined,
-        total_units_consumed: totalUnits,
-        items: nonZeroItems.length > 0 ? nonZeroItems : finalItems,
+        has_records: bundle.has_records,
+        data_source: bundle.primary_source,
+        source_label_ar: bundle.primary_source,
+        packaging_orders_count: bundle.packaging_orders_count,
+        boq_total_meals: bundle.boq_total_meals,
+        total_units_consumed: bundle.total_units_consumed,
+        items: itemsFormatted,
         ...(clarificationAr ? { clarification_ar: clarificationAr } : {}),
       };
     });
+
+    const markdownDateSet = new Set<string>();
+    const markdownBundles: Array<{ bundle: DateConsumptionBundle; label?: string }> = [];
+    const addMarkdownDate = (dateStr: string, label?: string) => {
+      if (!dateStr || markdownDateSet.has(dateStr)) return;
+      const bundle = itemizedBundlesMap.get(dateStr);
+      if (bundle) {
+        markdownDateSet.add(dateStr);
+        markdownBundles.push({ bundle, label });
+      }
+    };
+    for (const d of combinedDateMeta.explicitDates) {
+      addMarkdownDate(d, 'تاريخ مطلوب في الرسالة');
+    }
+    addMarkdownDate(riyadhCtx.todayRiyadh);
+    addMarkdownDate(riyadhCtx.yesterdayRiyadh);
+    addMarkdownDate(riyadhCtx.operationalTargetDate);
+
+    const itemizedConsumptionMarkdown = formatItemizedConsumptionMarkdown(
+      markdownBundles,
+      riyadhCtx
+    );
 
     const recentDatesTotalsMap = new Map<
       string,
       { target_date: string; total_units_consumed: number; item_count: number; data_source: string }
     >();
-    for (const [td, list] of rowsByTargetDate.entries()) {
+    const recentHistGrouped = new Map<string, number>();
+    const recentHistItems = new Map<string, Set<string>>();
+    for (const row of Array.isArray(recentHistRows) ? recentHistRows : []) {
+      const code = String(row.item_code || '').trim().toUpperCase();
+      const td = String(row.target_date || '').trim().slice(0, 10);
+      if (!code || !td || hiddenAdminCodes.has(code)) continue;
+      recentHistGrouped.set(td, (recentHistGrouped.get(td) || 0) + (Number(row.quantity_consumed ?? 0) || 0));
+      const set = recentHistItems.get(td) || new Set<string>();
+      set.add(code);
+      recentHistItems.set(td, set);
+    }
+    for (const [td, total] of recentHistGrouped.entries()) {
       recentDatesTotalsMap.set(td, {
         target_date: td,
-        total_units_consumed: Math.round(
-          list.reduce((s, r) => s + Number(r.quantity_consumed || 0), 0)
-        ),
-        item_count: list.length,
-        data_source: 'scheduled_deduction_log',
+        total_units_consumed: Math.round(total),
+        item_count: recentHistItems.get(td)?.size || 0,
+        data_source: 'سجل الخصم المجدول',
       });
     }
     for (const reqDateEntry of requestedDatesSummary) {
@@ -798,9 +684,11 @@ export async function buildRbacLiveContext(
       })),
       consumption_analytics: {
         riyadh_today: riyadhCtx.todayRiyadh,
+        riyadh_yesterday: riyadhCtx.yesterdayRiyadh,
         operational_t_plus_2_date: riyadhCtx.operationalTargetDate,
         latest_deduction_run: formattedDeductionRuns[0] || null,
         ran_today_morning_deduction_for: ranTodayRun?.target_date || null,
+        itemized_consumption_markdown: itemizedConsumptionMarkdown,
         requested_dates_consumption: requestedDatesSummary,
         recent_dates_totals: recentDatesTotals,
       },
@@ -1508,7 +1396,7 @@ export async function executePendingActionViaRpc(
     return {
       success: false,
       status: 'failed',
-      message: 'معذرة، صلاحيات حسابك ما تسمح بتنفيذ هذا النوع من العمليات.',
+      message: '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
     };
   }
 
@@ -1633,6 +1521,10 @@ function parseJsonResponseSafely(rawText: string): {
     try {
       const parsed = JSON.parse(jsonMatch[0]);
       if (parsed && typeof parsed.reply === 'string') {
+        const cleanReplyText = parsed.reply.trim();
+        if (!cleanReplyText) {
+          return null;
+        }
         let proposed: ProposedAgentAction | null = null;
         if (parsed.proposed_action && typeof parsed.proposed_action === 'object') {
           const pa = parsed.proposed_action;
@@ -1652,7 +1544,7 @@ function parseJsonResponseSafely(rawText: string): {
             ? toEnglishDigits(parsed.learned_rule.trim())
             : null;
         return {
-          reply: toEnglishDigits(parsed.reply.trim()),
+          reply: toEnglishDigits(cleanReplyText),
           proposed_action: proposed?.action_type ? proposed : null,
           learned_rule: rawLearned,
         };
@@ -1662,11 +1554,13 @@ function parseJsonResponseSafely(rawText: string): {
     }
   }
 
-  return {
-    reply: toEnglishDigits(trimmed),
-    proposed_action: null,
-    learned_rule: null,
-  };
+  return trimmed
+    ? {
+        reply: toEnglishDigits(trimmed),
+        proposed_action: null,
+        learned_rule: null,
+      }
+    : null;
 }
 
 function parseOfflineCreateUserFromPrompt(prompt: string): {
@@ -1758,7 +1652,16 @@ function buildDeterministicLiveReply(
             packaging_orders_count?: number;
             boq_total_meals?: number;
             total_units_consumed: number;
-            items: Array<{ item_code: string; item_name_ar: string; quantity_consumed: number }>;
+            items: Array<{
+              item_code: string;
+              item_name_ar: string;
+              consumed_quantity?: number;
+              quantity_consumed: number;
+              current_stock?: number;
+              main_stock?: number;
+              production_stock?: number;
+              data_source?: string;
+            }>;
             clarification_ar?: string;
           }>;
           recent_dates_totals?: Array<{
@@ -1796,7 +1699,7 @@ function buildDeterministicLiveReply(
   if (createIntentMatch && options?.allowActionParser) {
     if (!user.isAdmin) {
       return {
-        reply: `المعذرة يا ${user.displayName}، إنشاء حسابات مستخدمين جدد مقتصر على الإدارة (ADMIN / SUPERADMIN) فقط.`,
+        reply: '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -1930,7 +1833,7 @@ function buildDeterministicLiveReply(
   if (q.includes('نواقص') || q.includes('مخزون') || q.includes('shortage') || q.includes('inventory')) {
     if (!inv) {
       return {
-        reply: 'حياك الله، بس حسابك حالياً ما فيه صلاحية الاطلاع على إدارة المخزون.',
+        reply: '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -1961,7 +1864,7 @@ function buildDeterministicLiveReply(
   if (q.includes('مستحقات') || q.includes('مورد') || q.includes('دفعات') || q.includes('dues')) {
     if (!sup) {
       return {
-        reply: 'المعذرة، صلاحيات حسابك حالياً ما تشمل قسم الموردين والمشتريات.',
+        reply: '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -1991,7 +1894,7 @@ function buildDeterministicLiveReply(
   if (q.includes('أمر شراء') || q.includes('أوامر الشراء') || q.includes('شراء') || q.includes('po') || q.includes('orders')) {
     if (!sup) {
       return {
-        reply: 'المعذرة، حسابك حالياً ما يملك صلاحية عرض أوامر الشراء والموردين.',
+        reply: '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -2019,8 +1922,21 @@ function buildDeterministicLiveReply(
     };
   }
 
+  const isGreeting =
+    /^(?:السلام|وعليكم|مرحبا|أهلاً|اهلا|هلا|صباح|مساء|كيف\s+حالك|hi|hello|hey)(?:\s|$|[!؟.،])/i.test(
+      cleanPrompt
+    );
+  if (isGreeting) {
+    return {
+      reply: `حياك الله ${user.displayName}! معك **Zahi Agent**. تقدر تسألني عن النواقص بالمخزون، الاستهلاك بتاريخ محدد، مستحقات الموردين، أوامر الشراء، أو ترفع صورة/PDF فاتورة وأحللها لك فوراً.`,
+      proposed_action: null,
+      learned_rule: null,
+    };
+  }
+
   return {
-    reply: `حياك الله ${user.displayName}! معك **Zahi Agent**. تقدر تسألني عن النواقص بالمخزون، الاستهلاك بتاريخ محدد، مستحقات الموردين، أوامر الشراء، أو ترفع صورة/PDF فاتورة وأحللها لك فوراً.`,
+    reply:
+      '❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟',
     proposed_action: null,
     learned_rule: null,
   };
@@ -2122,6 +2038,16 @@ export async function generateZahiAgentResponse(params: {
     ? '"create_purchase_order" | "record_payment" | "adjust_stock" | "transfer_stock" | "create_task" | "toggle_item_visibility" | "create_user"'
     : '"create_purchase_order" | "record_payment" | "adjust_stock" | "transfer_stock" | "create_task"';
 
+  const itemizedConsumptionMarkdown = String(
+    (
+      liveContext as {
+        inventory?: {
+          consumption_analytics?: { itemized_consumption_markdown?: string };
+        };
+      }
+    )?.inventory?.consumption_analytics?.itemized_consumption_markdown || ''
+  ).trim();
+
   const systemPrompt = `أنت **Zahi Agent**، المساعد التشغيلي الذكي لبرج مراقبة مطاعم زاهي (Zahi Control Tower).
 المستخدم الحالي الذي يخاطبك الآن: **${user.displayName}** (المسمى: ${user.jobTitle || user.role} | الدور: ${user.role} | اسم الدخول: @${user.username}).
 خاطب المستخدم دائماً باحترام وباسمه الحقيقي (${user.displayName}) وبأسلوب سعودي راقٍ وقريب.
@@ -2144,24 +2070,33 @@ ${sopsText}
 ذاكرة التعلّم الدائمة وتصحيحات الإدارة السابقة (التزم بها ولا تكرر الأخطاء):
 ${lessonsText}
 
+${
+  itemizedConsumptionMarkdown
+    ? `بيانات استهلاك التغليف المحسوبة بدقة للتاريخ المطلوب (P1 إلى P13):
+${itemizedConsumptionMarkdown}
+`
+    : ''
+}
 القواعد الصارمة:
 1. استفسارات القراءة والتحديث (Read / Refresh):
-   - أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بلطف وأخبره أن صلاحياته لا تغطي القسم.
+   - أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بوضوح بالعبارة: "⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام."
    - إذا طلب المستخدم تحديث معلوماتك أو إعادة الفحص ("حدث معلوماتك"، "شيك مرة ثانية"، "تأكد من النظام"، "اعرض البيانات المحدثة")، اعتمد البيانات الحية المجلوبة تواً من Supabase في \`liveContext\` بتوقيت \`fresh_snapshot_timestamp_ksa\` ولخّص أحدث حالة بدون أخطاء وبدون إنشاء أي إجراء تغييري (\`"proposed_action": null\`).
+   - إذا كانت الرسالة غامضة أو غير مفهومة، لا تصمت أبداً؛ اطلب التوضيح بعبارة واضحة مثل: "❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟"
 2. بوابة الاعتماد الصارمة لأي تعديل (Write-Approval Gate):
    - يُمنع منعاً باتاً تعديل قاعدة البيانات أو تنفيذ أي إجراء تغييري مباشرة دون موافقة صريحة من المستخدم!
    - عند وجود طلب إنشاء أو تعديل فعلي (أمر شراء، دفعة مالية، تعديل مخزون، تحويل داخلي، إسناد مهمة، تفعيل ظهور صنف، أو إنشاء مستخدم للادمن فقط)، جهّز الحقل \`proposed_action\` بالبيانات الدقيقة، ولخّص التفاصيل بوضوح في \`reply\` (بما في ذلك نوع الدفع لأمر الشراء: \`سداد كامل\` أو \`عربون + جدولة دفعات\` أو \`آجل\`، ونافذة الاستلام: \`3:00 PM - 10:00 PM KSA\`)، واختم بالسؤال الصريح: **"هل تعتمد تنفيذ هذا الإجراء؟"**
-3. دقة تواريخ الاستهلاك والحساب الحي المباشر:
-   - عند السؤال عن "استهلاك اليوم" أو "اليوم 13" أو "13 ديسمبر" أو أي تاريخ محدد، راجع \`inventory.consumption_analytics.requested_dates_consumption\` واذكر \`target_date\` صراحةً (**YYYY-MM-DD**).
-   - بيّن بوضوح مصدر الرقم المذكور في \`source_label_ar\` (\`scheduled_deduction_log\` من سجل الخصم اليومي المجدول، أو \`live_boq_packaging\` المحسوب حياً ومباشرة من \`techrar_packaging_report\` و \`techrar_boq\` + \`bom_packaging\`). ولا تستبدل أبداً تاريخاً مطلوباً بتقرير تاريخ أقدم!
+3. قاعدة صارمة لذكر كميات استهلاك التغليف بالأرقام (P1–P13):
+   - When the user asks about consumption for a date, you MUST list the exact numeric quantities for every consumed packaging item (\`P1\`–\`P13\`) from the provided calculated table (e.g. السليف P6، الأكياس P8، صحن السلطة P4، أدوات المائدة P7، إلخ) along with remaining stock (\`current_stock\`) and exact \`data_source\` (\`سجل الخصم المجدول\` أو \`حساب مباشر من فواتير تكرار\`). NEVER give generic advice to check BOM manually or say you cannot compute it.
+   - If total consumption for that date is genuinely \`0\` (e.g., Friday delivery / Wednesday prep off-day or no orders uploaded yet), state explicitly: \`لا توجد طلبات أو استهلاك مسجل ليوم YYYY-MM-DD (الكمية 0)\`.
+   - اذكر دائماً \`target_date\` (**YYYY-MM-DD**) صراحةً ولا تستبدل تاريخاً مطلوباً بتاريخ أقدم.
 4. إنشاء مستخدم جديد (\`create_user\` — مخصص لـ ADMIN / SUPERADMIN فقط):
-   - إذا لم يكن المستخدم أدمن (\`user.is_admin === false\`) وطلب إنشاء مستخدم، ارفض بأدب وأخبره أن إنشاء الحسابات محصور للإدارة فقط واجعل \`"proposed_action": null\`.
+   - إذا لم يكن المستخدم أدمن (\`user.is_admin === false\`) وطلب إنشاء مستخدم، ارفض بأدب بهذه العبارة: "⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام." واجعل \`"proposed_action": null\`.
    - للأدمن فقط: استخرج \`username\` (مطلوب) و \`password\` (مطلوب، لا يقل عن 4 خانات) و \`name_ar\` (افتراضياً = \`username\`) و \`email\` (اختياري) و \`role\` (\`admin\` أو \`FINANCE\` أو \`inventory\` أو \`STAFF\`) و \`permissions\` (اختياري). إذا نقص \`username\` أو \`password\` اجعل \`"proposed_action": null\` واطلبهما بأدب من الأدمن.
    - تحذير أمني صارم: لا تكتب كلمة المرور الخام أبداً في \`reply\` أو \`summary_ar\` — اعرضها دائماً مقنّعة بهذا الشكل \`••••••\` واختم بـ **"هل تعتمد إنشاء هذا المستخدم؟"**.
 5. قراءة الصور والفواتير (Multimodal Vision): إذا أرفق المستخدم صورة أو فاتورة أو سند استلام أو باركود أو PDF، اقرأ جميع التفاصيل والأصناف والكميات والأسعار والإجمالي واسم المورد بدقة، وقارنها ببيانات النظام، ثم اعرضها للمستخدم واسأله إذا كان يرغب باعتماد تسجيلها.
 6. أخرج دائماً JSON صالحاً بهذا الشكل فقط:
 {
-  "reply": "ردك المختصر والمهني باللهجة السعودية البيضاء وأرقام 0-9",
+  "reply": "ردك المختصر والمهني باللهجة السعودية البيضاء وأرقام 0-9 (يجب ألا يكون فارغاً أبداً)",
   "learned_rule": ${
     isAdminCorrection
       ? '"صياغة مختصرة وواضحة لقاعدة قابلة لإعادة الاستخدام بناءً على تصحيح الأدمن (أرقام 0-9)"'
@@ -2525,9 +2460,8 @@ export async function runZahiAgentTurn(params: {
     const proposed = llmResult.proposed_action;
 
     if (!canUserExecuteActionType(user, proposed.action_type)) {
-      finalReply = isCreateUserActionType(proposed.action_type)
-        ? `المعذرة يا ${user.displayName}، إنشاء حسابات مستخدمين جدد مقتصر على الإدارة (ADMIN / SUPERADMIN) فقط.`
-        : `المعذرة يا ${user.displayName}، صلاحيات حسابك الحالية ما تسمح بتنفيذ هذا الإجراء. إذا تبي نرفعه للإدارة خبرني.`;
+      finalReply =
+        '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.';
     } else if (isCreateUserActionType(proposed.action_type)) {
       const rawPayload = (proposed.payload || {}) as Record<string, unknown>;
       const cleanUsername = toEnglishDigits(
@@ -2676,6 +2610,12 @@ export async function runZahiAgentTurn(params: {
     }
   }
 
+  // Guarantee non-empty reply on every turn (zero-silence guarantee)
+  if (!finalReply || !finalReply.trim()) {
+    finalReply =
+      '❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟';
+  }
+
   // 5. Save AI response to unified zahi_agent_messages
   const savedAgentMsg = await saveAgentMessageRow(supabaseAdmin, {
     userId: user.id,
@@ -2741,7 +2681,8 @@ export async function handlePendingActionDecision(params: {
       httpStatus: 403,
       success: false,
       status: 'forbidden',
-      message: 'غير مصرح لك باعتماد أو إلغاء هذا النوع من العمليات.',
+      message:
+        '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
     };
   }
 

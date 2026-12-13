@@ -18,6 +18,7 @@ import {
   getDaysSinceRestock,
 } from '@/constants/inventoryCodes';
 import { triggerLowStockEmail } from '@/lib/notifications';
+import { computeInventoryStockHealth } from '@/lib/inventoryHealth';
 import { Building2, Check, X, AlertTriangle, RefreshCw, PackageCheck, UploadCloud, FileText, CheckCircle2, Loader2, ArrowUpRight, Sparkles, ArrowUpDown, ChevronDown, Clock, Calendar, SlidersHorizontal, PlusCircle, MinusCircle, Scale, Search, Package, ShieldAlert, User, ArrowLeftRight, ClipboardCheck } from 'lucide-react';
 import { useSession } from 'next-auth/react';
 import { isAdminRole } from '@/lib/permissions';
@@ -1623,7 +1624,7 @@ export default function InventoryClient({
     return compareItemCodes(a.item_code, b.item_code);
   });
 
-  // Strictly exclude staging items (is_admin_only === true) from ALL KPI counts & coverage metrics
+  // Strictly exclude staging items (is_admin_only === true) from ALL KPI counts & readiness metrics
   const activeOperationalItems = useMemo(
     () => inventoryItems.filter((item) => item.is_admin_only !== true),
     [inventoryItems]
@@ -1632,9 +1633,11 @@ export default function InventoryClient({
     0,
     inventoryItems.length - activeOperationalItems.length
   );
-  const lowStockCount = activeOperationalItems.filter(
-    (i) => getItemTotalStock(i) <= Number(i.reorder_level ?? 0)
-  ).length;
+  const stockHealthMetrics = useMemo(
+    () => computeInventoryStockHealth(activeOperationalItems),
+    [activeOperationalItems]
+  );
+  const lowStockCount = stockHealthMetrics.belowMin;
 
   /**
    * PDF Export for Daily Consumption Report (Physical Cross-Check Report):
@@ -2769,16 +2772,22 @@ export default function InventoryClient({
 
         <div className="bg-white/[0.06] backdrop-blur-[2px] backdrop-saturate-[1.1] border border-white/[0.24] shadow-[0_6px_20px_rgba(0,0,0,0.10),inset_0_1px_0_rgba(255,255,255,0.20)] rounded-2xl p-6 flex flex-col justify-between transition-all duration-200">
           <div className="text-xs font-bold text-slate-100 drop-shadow-sm">{t('inventory.kpiCoverage')}</div>
-          <div className="text-3xl font-extrabold text-white font-mono tracking-wider mt-2 drop-shadow-sm">
+          <div
+            className="text-3xl font-extrabold text-white font-mono tracking-wider mt-2 drop-shadow-sm"
+            dir="ltr"
+            lang="en"
+          >
             {isLoadingInventory && inventoryItems.length === 0 ? (
               <Loader2 className="w-6 h-6 animate-spin text-white/70" />
             ) : (
-              activeOperationalItems.length > 0
-                ? `${Math.round(((activeOperationalItems.length - lowStockCount) / activeOperationalItems.length) * 100)}%`
-                : '0%'
+              `${toEnglishDigits(stockHealthMetrics.readinessPercent)}%`
             )}
           </div>
-          <div className="text-xs text-white/80 font-semibold mt-1 drop-shadow-sm">{t('inventory.kpiCoverageDesc')}</div>
+          <div className="text-xs text-white/80 font-semibold mt-1 drop-shadow-sm">
+            {lang === 'en'
+              ? `${toEnglishDigits(stockHealthMetrics.safe)} safe • ${toEnglishDigits(stockHealthMetrics.approaching)} approaching • ${toEnglishDigits(stockHealthMetrics.belowMin)} low`
+              : `${toEnglishDigits(stockHealthMetrics.safe)} آمن • ${toEnglishDigits(stockHealthMetrics.approaching)} قريب • ${toEnglishDigits(stockHealthMetrics.belowMin)} ناقص`}
+          </div>
         </div>
       </div>
 

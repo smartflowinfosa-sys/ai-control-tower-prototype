@@ -281,9 +281,14 @@ export function extractRequestedConsumptionDatesWithMeta(
     pushValidYmd(Number(m[3]), Number(m[2]), Number(m[1]), true);
   }
 
-  // 3. Short DD/MM (avoid matching if already part of 20xx year)
-  for (const m of clean.matchAll(/(?:^|[^\d-])(\d{1,2})\/(\d{1,2})(?!\/\d)(?!\d)/g)) {
-    pushValidYmd(defaultYear, Number(m[2]), Number(m[1]), true);
+  // 3. Short DD/MM or DD-MM (avoid matching if already part of 20xx year)
+  for (const m of clean.matchAll(/(?:^|[^\d-])(\d{1,2})[-/](\d{1,2})(?![-/]\d)(?!\d)/g)) {
+    const first = Number(m[1]);
+    const second = Number(m[2]);
+    // Guard against YYYY prefixes just in case
+    if (first <= 31 && second <= 12) {
+      pushValidYmd(defaultYear, second, first, true);
+    }
   }
 
   // 4. Day + MonthName (+ optional Year): "13 ديسمبر", "13 ديسمبر 2026", "13 dec"

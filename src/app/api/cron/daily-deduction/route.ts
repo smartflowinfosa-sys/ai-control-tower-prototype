@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { supabase as anonSupabase } from '@/lib/supabase';
+import { DEFAULT_TECHRAR_CITY_IDS } from '@/constants/techrarCities';
 
 const TECHRAR_BOQ_URL =
   process.env.TECHRAR_API_URL ||
@@ -243,7 +244,7 @@ async function fetchAndSyncBoq(
         from_date: targetDate,
         to_date: targetDate,
         status: st,
-        cities_ids: [4, 1, 12],
+        cities_ids: [...DEFAULT_TECHRAR_CITY_IDS],
         dispatch_branch_ids: [],
         group_by_reference: false,
         grouped: 0,
@@ -474,7 +475,7 @@ async function fetchAndSyncPackaging(
           const payload = {
             restaurant_id: 715,
             date: targetDate,
-            cities_ids: [4, 1, 12],
+            cities_ids: [...DEFAULT_TECHRAR_CITY_IDS],
             dispatch_branch_ids: [],
             status: st,
             type: 'subscription',

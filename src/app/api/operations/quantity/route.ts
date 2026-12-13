@@ -1,6 +1,11 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { supabase as anonSupabase } from '@/lib/supabase';
+import {
+  DEFAULT_TECHRAR_CITY_IDS,
+  isFullTechrarCitiesList,
+  resolveTechrarCityIdsInput,
+} from '@/constants/techrarCities';
 
 interface TechrarRawItem {
   id?: number | string;
@@ -289,7 +294,8 @@ async function syncSupabaseCache(
 async function handleBoqRequest(
   fromDate: string,
   toDate: string,
-  status: string
+  status: string,
+  citiesIds: number[] = DEFAULT_TECHRAR_CITY_IDS
 ) {
   // 1. Request Headers
   const token =
@@ -323,7 +329,9 @@ async function handleBoqRequest(
     process.env.TECHRAR_API_URL ||
     'https://api.techrar.com/api/v1/dashboard/bill-of-quantity/';
 
-  console.log(`[Techrar BOQ] Fetching statuses: ${statusesToFetch.join(', ')} from: ${url}`);
+  console.log(
+    `[Techrar BOQ] Fetching statuses: ${statusesToFetch.join(', ')} | cities_ids: [${citiesIds.join(', ')}] from: ${url}`
+  );
 
   // 3. Fetch Concurrently (Promise.all)
   const fetchPromises = statusesToFetch.map(async (st) => {
@@ -333,7 +341,7 @@ async function handleBoqRequest(
       from_date: fromDate,
       to_date: toDate,
       status: st,
-      cities_ids: [4, 1, 12],
+      cities_ids: citiesIds,
       dispatch_branch_ids: [],
       group_by_reference: false,
       grouped: 0,
@@ -468,10 +476,14 @@ async function handleBoqRequest(
   await enrichWithMenuMeta(aggregatedItems);
 
   // 5. Read-only Supabase Cache Sync (no inventory deductions triggered from UI/API)
+  // STRICT GUARD: NEVER overwrite master `techrar_boq` when filtering a single city / subset of cities
+  // or querying a multi-day range or partial status filter.
   const isSingleDate = fromDate === toDate;
-  const isFullStatusSync = !status || status === 'الكل';
+  const isFullStatusSync = !status || status === 'الكل' || status.toLowerCase() === 'all';
+  const isFullCitiesSync =
+    citiesIds.length === DEFAULT_TECHRAR_CITY_IDS.length && isFullTechrarCitiesList(citiesIds);
 
-  if (isSingleDate && aggregatedItems.length > 0) {
+  if (isSingleDate && isFullCitiesSync && isFullStatusSync && aggregatedItems.length > 0) {
     await syncSupabaseCache(fromDate, aggregatedItems, isFullStatusSync);
   }
 
@@ -483,12 +495,14 @@ async function handleBoqRequest(
     items: aggregatedItems,
     totalMeals,
     uniqueCount: aggregatedItems.length,
+    cities_ids: citiesIds,
+    read_only_filter: !(isSingleDate && isFullCitiesSync && isFullStatusSync),
     source: 'techrar_live_merged',
   });
 }
 
 /**
- * POST handler accepting { from_date, to_date, status }
+ * POST handler accepting { from_date, to_date, status, city?, cities_ids? }
  */
 export async function POST(request: Request) {
   try {
@@ -501,7 +515,12 @@ export async function POST(request: Request) {
         ? String(body.status).trim()
         : 'الكل';
 
-    return await handleBoqRequest(from_date, to_date, status);
+    const citiesIds = resolveTechrarCityIdsInput({
+      cities_ids: body.cities_ids,
+      city: body.city ?? body.city_id,
+    });
+
+    return await handleBoqRequest(from_date, to_date, status, citiesIds);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Internal server error';
     console.error('[POST /api/operations/quantity] Error:', err);

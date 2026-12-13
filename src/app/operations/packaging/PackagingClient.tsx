@@ -27,6 +27,7 @@ import {
   Search,
 } from 'lucide-react';
 import GlassSelect from '@/components/common/GlassSelect';
+import { TECHRAR_CITIES } from '@/constants/techrarCities';
 
 interface ApiPackagingItem {
   id?: string;
@@ -87,7 +88,7 @@ const STATUS_OPTIONS = [
   'لم يتم استلامه من قبل العميل',
 ];
 
-const DEFAULT_CITIES = ['الكل', 'الرياض', 'جدة', 'مكة المكرمة'];
+const DEFAULT_CITIES = ['الكل', ...TECHRAR_CITIES.map((c) => c.nameAr)];
 const DEFAULT_SERVICE_TYPES = ['الكل', 'التوصيل', 'استلام العميل'];
 const DEFAULT_WINDOWS = [
   'الكل',
@@ -99,9 +100,7 @@ const DEFAULT_WINDOWS = [
 const DEFAULT_BRANCHES = [
   'الكل',
   'بدون',
-  'الرياض (فرع التوصيل)',
-  'جده (فرع التوصيل)',
-  'مكة المكرمة (فرع التوصيل)',
+  ...TECHRAR_CITIES.map((c) => c.branchNameAr),
 ];
 
 /**
@@ -456,13 +455,16 @@ export default function PackagingClient() {
     const q = searchQuery.trim().toLowerCase();
 
     return rows.filter((r) => {
-      // City filter (handles جدة <-> جده and city_id mapping)
+      // City filter (handles جدة <-> جده / المدينة المنورة <-> المدينة and city_id mapping)
       if (city !== 'الكل') {
         const normCity = normalizeAr(city);
+        const matchedCityDef = TECHRAR_CITIES.find(
+          (c) => normalizeAr(c.nameAr) === normCity
+        );
         const matchById =
-          (normCity === normalizeAr('الرياض') && r.cityId === 4) ||
-          (normCity === normalizeAr('جدة') && r.cityId === 1) ||
-          (normCity === normalizeAr('مكة المكرمة') && r.cityId === 12);
+          (matchedCityDef && r.cityId === matchedCityDef.id) ||
+          ((normCity === normalizeAr('المدينة المنورة') || normCity === normalizeAr('المدينة')) &&
+            r.cityId === 55);
         const matchByName =
           r.cityName !== '-' && normalizeAr(r.cityName).includes(normCity);
         if (!matchById && !matchByName) return false;

@@ -7,6 +7,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { isAdminRole, normalizePermissions, type ModulePermissionKey } from '@/lib/permissions';
 import { isClosedOrArchivedPO } from '@/lib/poAuth';
+import { computeInventoryStockHealth, type InventoryHealthInput } from '@/lib/inventoryHealth';
 import { logSystemAction } from '@/lib/auditLog';
 import { toEnglishDigits } from '@/lib/telegramLinking';
 import { sendHtmlEmail } from '@/lib/email';
@@ -363,31 +364,16 @@ export async function GET() {
     let productionAlertsCount: number | null = null;
 
     if (Array.isArray(invRes.data)) {
-      const invRows = (invRes.data as Array<Record<string, unknown>>).filter(
-        (row) => row.is_admin_only !== true
-      );
-      const tracked = invRows.filter((row) => {
-        const rl = Number(row.reorder_level);
-        return Number.isFinite(rl) && rl > 0;
-      });
-      const getRowTotal = (row: Record<string, unknown>) =>
-        row.main_stock != null || row.production_stock != null
-          ? Number(row.main_stock ?? 0) + Number(row.production_stock ?? 0)
-          : Number(row.current_stock ?? 0);
-      const critical = tracked.filter(
-        (row) => getRowTotal(row) <= Number(row.reorder_level)
-      );
-      const safe = tracked.filter(
-        (row) => getRowTotal(row) > Number(row.reorder_level)
-      );
-      const prodAlerts = invRows.filter((row) => Number(row.production_stock ?? 0) <= 0);
+      const rawInvRows = invRes.data as Array<InventoryHealthInput & { production_stock?: number | null }>;
+      const health = computeInventoryStockHealth(rawInvRows);
+      const activeInvRows = rawInvRows.filter((row) => row.is_admin_only !== true);
+      const prodAlerts = activeInvRows.filter((row) => Number(row.production_stock ?? 0) <= 0);
 
       if (canSeeInventory || canSeeProjects) {
-        criticalInventoryCount = critical.length;
+        criticalInventoryCount = health.belowMin;
       }
       if (canSeeInventory) {
-        warehouseReadinessPct =
-          tracked.length > 0 ? Math.round((safe.length / tracked.length) * 100) : 100;
+        warehouseReadinessPct = health.readinessPercent;
       }
       if (canSeeKitchen) {
         productionAlertsCount = prodAlerts.length;

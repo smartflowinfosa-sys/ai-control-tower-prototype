@@ -28,6 +28,7 @@ import {
   PackageCheck,
   Loader2
 } from 'lucide-react';
+import { TECHRAR_CITIES, resolveTechrarCityIdsInput } from '@/constants/techrarCities';
 import Link from 'next/link';
 import GlassSelect from '@/components/common/GlassSelect';
 import TikrarSmartReaderModal from '@/components/production/TikrarSmartReaderModal';
@@ -100,7 +101,8 @@ export default function QuantityClient() {
     async (
       fromDateStr: string,
       toDateStr: string,
-      statusStr: string
+      statusStr: string,
+      cityStr = 'ALL'
     ): Promise<boolean> => {
       const activeFrom = fromDateStr || todayIso();
       const activeTo = toDateStr || activeFrom;
@@ -108,6 +110,11 @@ export default function QuantityClient() {
         statusStr !== undefined && statusStr !== null && statusStr !== ''
           ? statusStr
           : 'الكل';
+      const activeCity =
+        cityStr !== undefined && cityStr !== null && cityStr !== ''
+          ? cityStr
+          : 'ALL';
+      const resolvedCityIds = resolveTechrarCityIdsInput({ city: activeCity });
       const reqId = ++requestIdRef.current;
 
       setIsLoadingData(true);
@@ -120,6 +127,8 @@ export default function QuantityClient() {
             from_date: activeFrom,
             to_date: activeTo,
             status: activeStatus,
+            city: activeCity,
+            cities_ids: resolvedCityIds,
           }),
         });
 
@@ -177,6 +186,8 @@ export default function QuantityClient() {
             from_date: dateFrom,
             to_date: dateTo,
             status,
+            city,
+            cities_ids: resolveTechrarCityIdsInput({ city }),
           }),
         });
 
@@ -288,7 +299,7 @@ export default function QuantityClient() {
     inFlightFilterRef.current = true;
     setIsFiltering(true);
     try {
-      const ok = await fetchLiveTechrarBoq(dateFrom, dateTo, status);
+      const ok = await fetchLiveTechrarBoq(dateFrom, dateTo, status, city);
       setIsFiltered(true);
       if (ok) {
         showToast('✅ تم جلب البيانات بنجاح');
@@ -317,7 +328,7 @@ export default function QuantityClient() {
     setGroupBySize(false);
     setCurrentPage(1);
     setIsFiltered(false);
-    void fetchLiveTechrarBoq(today, today, 'الكل').then((ok) => {
+    void fetchLiveTechrarBoq(today, today, 'الكل', 'ALL').then((ok) => {
       if (ok) {
         showToast('✅ تم جلب البيانات بنجاح');
       }
@@ -522,9 +533,11 @@ export default function QuantityClient() {
               className="w-full bg-white/10 backdrop-blur-md border border-white/20 rounded-xl px-3.5 py-2.5 text-sm text-white font-bold focus:outline-none cursor-pointer hover:bg-white/15 transition-colors"
             >
               <option value="ALL">الكل (جميع المدن)</option>
-              <option value="الرياض">الرياض</option>
-              <option value="مكة المكرمة">مكة المكرمة</option>
-              <option value="جدة">جدة</option>
+              {TECHRAR_CITIES.map((c) => (
+                <option key={c.id} value={c.nameAr}>
+                  {c.nameAr}
+                </option>
+              ))}
             </GlassSelect>
           </div>
 
@@ -541,9 +554,11 @@ export default function QuantityClient() {
             >
               <option value="الكل">الكل</option>
               <option value="بدون">بدون</option>
-              <option value="الرياض (فرع التوصيل)">الرياض (فرع التوصيل)</option>
-              <option value="مكة المكرمة (فرع التوصيل)">مكة المكرمة (فرع التوصيل)</option>
-              <option value="جدة (فرع التوصيل)">جدة (فرع التوصيل)</option>
+              {TECHRAR_CITIES.map((c) => (
+                <option key={c.id} value={c.branchNameAr}>
+                  {c.branchNameAr}
+                </option>
+              ))}
             </GlassSelect>
           </div>
 

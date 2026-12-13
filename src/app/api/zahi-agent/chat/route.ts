@@ -257,13 +257,21 @@ export async function POST(req: NextRequest) {
       attachmentUrl: resolvedAttachmentUrl,
     });
 
-    return NextResponse.json(result);
+    const safeReply =
+      String(result?.reply || '').trim() ||
+      '❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟';
+
+    return NextResponse.json({
+      ...result,
+      reply: safeReply,
+    });
   } catch (err: unknown) {
     console.error('[POST /api/zahi-agent/chat] Error:', err);
     return NextResponse.json(
       {
         success: false,
-        error: 'تعذر معالجة الرسالة حالياً، جرب مرة ثانية بعد لحظات.',
+        reply: '⚠️ حدث عطل مؤقت أثناء جلب البيانات من الخادم، يرجى المحاولة مرة أخرى بعد قليل.',
+        error: '⚠️ حدث عطل مؤقت أثناء جلب البيانات من الخادم، يرجى المحاولة مرة أخرى بعد قليل.',
       },
       { status: 500 }
     );

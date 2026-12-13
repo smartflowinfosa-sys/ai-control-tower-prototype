@@ -3,6 +3,7 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { isAdminRole } from '@/lib/permissions';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import { computeLiveConsumptionStatsForDates } from '@/lib/consumptionEngine';
 
 interface HistoryRow {
   id: number;
@@ -172,86 +173,21 @@ export async function GET(request: NextRequest) {
       chainDates = chainDates.filter((d) => d <= rawEndDate);
     }
 
-    // 4. Identify which dates are missing for packaging items (P7, P8) and BOM items (P1..P6, P9..P11)
-    const missingPackagingDates = new Set<string>();
-    const missingBoqDates = new Set<string>();
+    // 4. Identify which dates are missing for packaging & BOM items
+    const missingDates = new Set<string>();
 
     for (const code of targetItems) {
       for (const date of chainDates) {
         const key = `${code}__${date}`;
-        const existing = existingMap.get(key);
-        if (!existing) {
-          if (code === 'P8' || code === 'P7') {
-            missingPackagingDates.add(date);
-          } else {
-            missingBoqDates.add(date);
-          }
+        if (!existingMap.has(key)) {
+          missingDates.add(date);
         }
       }
     }
 
-    // 5. Fetch required packaging and BOQ/BOM data for missing dates (all >= CUTOFF_DATE)
-    const bagsCountByDate = new Map<string, number>();
-    const cutleryCountByDate = new Map<string, number>();
-
-    if (missingPackagingDates.size > 0) {
-      const { data: pkgRows } = await supabase
-        .from('techrar_packaging_report')
-        .select('report_date, package_name')
-        .in('report_date', Array.from(missingPackagingDates))
-        .gte('report_date', CUTOFF_DATE)
-        .limit(10000);
-
-      for (const row of pkgRows || []) {
-        const d = String(row.report_date || '');
-        if (!d || d < CUTOFF_DATE) continue;
-        bagsCountByDate.set(d, (bagsCountByDate.get(d) || 0) + 1);
-
-        const pkgName = String(row.package_name || '').trim();
-        const cutleryAdd = pkgName.includes('غداء') ? 1 : 2;
-        cutleryCountByDate.set(d, (cutleryCountByDate.get(d) || 0) + cutleryAdd);
-      }
-    }
-
-    const boqSumsByItemAndDate = new Map<string, number>();
-
-    if (missingBoqDates.size > 0) {
-      const [{ data: boqRows }, { data: bomRows }] = await Promise.all([
-        supabase
-          .from('techrar_boq')
-          .select('report_date, product_id, quantity')
-          .in('report_date', Array.from(missingBoqDates))
-          .gte('report_date', CUTOFF_DATE),
-        supabase
-          .from('bom_packaging')
-          .select('inventory_item_code, meal_code, quantity_used'),
-      ]);
-
-      const bomLookup = new Map<string, number>();
-      for (const bom of bomRows || []) {
-        const k = `${String(bom.inventory_item_code).toUpperCase()}__${String(bom.meal_code)}`;
-        bomLookup.set(k, Number(bom.quantity_used || 0));
-      }
-
-      for (const boq of boqRows || []) {
-        const d = String(boq.report_date || '');
-        const pid = String(boq.product_id || '');
-        const boqQty = Number(boq.quantity || 0);
-        if (!d || d < CUTOFF_DATE || !pid || boqQty <= 0) continue;
-
-        for (const code of targetItems) {
-          if (code === 'P7' || code === 'P8') continue;
-          const used = bomLookup.get(`${code}__${pid}`);
-          if (used && used > 0) {
-            const sumKey = `${code}__${d}`;
-            boqSumsByItemAndDate.set(
-              sumKey,
-              (boqSumsByItemAndDate.get(sumKey) || 0) + boqQty * used
-            );
-          }
-        }
-      }
-    }
+    // 5. Fetch required packaging and BOQ/BOM data via unified consumptionEngine (all >= CUTOFF_DATE)
+    const validMissingDates = Array.from(missingDates).filter((d) => d >= CUTOFF_DATE);
+    const liveStatsByDate = await computeLiveConsumptionStatsForDates(supabase, validMissingDates);
 
     // 6. Build unified rows per item with backward balance chaining
     // HALTS STRICTLY at CUTOFF_DATE ('2026-11-07')
@@ -275,14 +211,17 @@ export async function GET(request: NextRequest) {
           allFinalRows.push(existing);
           anchor = Number(existing.balance_before ?? anchor);
         } else {
-          // Calculate dynamically on-the-fly
+          // Calculate dynamically on-the-fly (staging is_admin_only items remain 0 until activated)
+          const stats = liveStatsByDate.get(date);
           let dynamicConsumed = 0;
-          if (code === 'P8') {
-            dynamicConsumed = bagsCountByDate.get(date) || 0;
-          } else if (code === 'P7') {
-            dynamicConsumed = cutleryCountByDate.get(date) || 0;
-          } else {
-            dynamicConsumed = boqSumsByItemAndDate.get(key) || 0;
+          if (!hiddenAdminCodes.has(code) && stats) {
+            if (code === 'P8' || code === 'P12') {
+              dynamicConsumed = stats.bagsCount || 0;
+            } else if (code === 'P7') {
+              dynamicConsumed = stats.cutleryCount || 0;
+            } else {
+              dynamicConsumed = Math.round((stats.boqByItem.get(code) || 0) * 100) / 100;
+            }
           }
 
           const balanceAfter = anchor;

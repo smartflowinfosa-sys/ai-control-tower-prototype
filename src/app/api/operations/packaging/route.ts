@@ -1,6 +1,12 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { supabase as anonSupabase } from '@/lib/supabase';
+import {
+  DEFAULT_TECHRAR_CITY_IDS,
+  isFullTechrarCitiesList,
+  resolveTechrarCityIdsInput,
+  TECHRAR_CITY_ID_TO_NAME_AR,
+} from '@/constants/techrarCities';
 
 const TECHRAR_PACKAGING_URL =
   'https://api.techrar.com/api/v1/dashboard/subscription-packaging/';
@@ -198,9 +204,11 @@ function transformTechrarItem(
     raw.city && typeof raw.city === 'object' ? (raw.city as Record<string, unknown>) : null;
   const cityIdRaw = cityObj ? Number(cityObj.id) : NaN;
   const cityId = Number.isFinite(cityIdRaw) ? cityIdRaw : null;
-  const cityName = cityObj
-    ? toCleanString(cityObj.name_ar) || toCleanString(cityObj.name_en)
-    : toCleanString(raw.city);
+  const cityName =
+    (cityObj
+      ? toCleanString(cityObj.name_ar) || toCleanString(cityObj.name_en)
+      : toCleanString(raw.city)) ||
+    (cityId !== null ? TECHRAR_CITY_ID_TO_NAME_AR[cityId] || '' : '');
 
   const packageName = (
     toCleanString(raw.package_name) ||
@@ -253,7 +261,7 @@ async function fetchPackagingForStatus(
   token: string,
   selectedDate: string,
   statusCode: string,
-  citiesIds: number[] = [4, 1, 12],
+  citiesIds: number[] = DEFAULT_TECHRAR_CITY_IDS,
   dispatchBranchIds: number[] = []
 ): Promise<FetchOutcome> {
   const payload = {
@@ -389,10 +397,11 @@ export async function POST(request: Request) {
 
     const forceRefresh = Boolean(body.force_refresh);
 
-    const citiesIds: number[] =
-      Array.isArray(body.cities_ids) && body.cities_ids.length > 0
-        ? body.cities_ids.map(Number).filter(Number.isFinite)
-        : [4, 1, 12];
+    const citiesIds = resolveTechrarCityIdsInput({
+      cities_ids: body.cities_ids,
+      city: body.city ?? body.city_id,
+    });
+    const isFullCitiesSync = isFullTechrarCitiesList(citiesIds);
 
     const dispatchBranchIds: number[] = Array.isArray(body.dispatch_branch_ids)
       ? body.dispatch_branch_ids.map(Number).filter(Number.isFinite)
@@ -411,8 +420,8 @@ export async function POST(request: Request) {
       lastSyncTimestamps.get(allCacheKey) ?? 0
     );
 
-    // Prevent redundant external API calls if recently synced to Supabase
-    if (!forceRefresh && lastSync > 0 && now - lastSync < SYNC_TTL_MS) {
+    // Prevent redundant external API calls if recently synced to Supabase for all 4 cities
+    if (isFullCitiesSync && !forceRefresh && lastSync > 0 && now - lastSync < SYNC_TTL_MS) {
       const { records, dbError } = await fetchFromSupabase(
         selectedDate,
         isFetchAll ? null : statusCodes
