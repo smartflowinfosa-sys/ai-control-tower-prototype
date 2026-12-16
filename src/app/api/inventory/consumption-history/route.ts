@@ -23,6 +23,8 @@ const MASTER_CODES = ['P1', 'P2', 'P3', 'P4', 'P5', 'P6', 'P7', 'P8', 'P9', 'P10
  * The system MUST NOT track, calculate, or display any consumption prior to 2026-11-07.
  */
 const CUTOFF_DATE = '2026-11-07';
+const P12_P13_START_DATE = '2026-12-19';
+const isP12OrP13 = (code?: string | null): boolean => code === 'P12' || code === 'P13';
 
 function getDatesBetween(startDate: string, endDate: string): string[] {
   const dates: string[] = [];
@@ -54,6 +56,15 @@ export async function GET(request: NextRequest) {
     const rawStartDate = searchParams.get('start_date')?.trim();
     const rawEndDate = searchParams.get('end_date')?.trim();
 
+    // Strict start date guard for P12 & P13 ONLY: never query or generate rows before 2026-12-19
+    if (isP12OrP13(itemCode) && rawEndDate && rawEndDate < P12_P13_START_DATE) {
+      return NextResponse.json({
+        success: true,
+        data: [],
+        consumptionByItem: { [itemCode!]: 0 },
+      });
+    }
+
     // If a specific endDate is requested and it is strictly before the physical stocktake cutoff date,
     // return an empty dataset immediately because no consumption is tracked or valid before 2026-11-07.
     if (rawEndDate && rawEndDate < CUTOFF_DATE) {
@@ -78,7 +89,7 @@ export async function GET(request: NextRequest) {
     // 1. Fetch current stock for items from inventory_items (respecting is_admin_only)
     const { data: invItems } = await supabase
       .from('inventory_items')
-      .select('item_code, current_stock, is_admin_only');
+      .select('item_code, current_stock, production_stock, is_admin_only');
 
     const hiddenAdminCodes = new Set(
       (invItems || [])
@@ -106,6 +117,13 @@ export async function GET(request: NextRequest) {
       ])
     );
 
+    const productionStockByItem = new Map<string, number>(
+      visibleInvItems.map((i) => [
+        String(i.item_code).trim().toUpperCase(),
+        Number(i.production_stock ?? 0),
+      ])
+    );
+
     const visibleMasterCodes = MASTER_CODES.filter((c) => !hiddenAdminCodes.has(c));
     const allInventoryCodes = Array.from(
       new Set([
@@ -116,11 +134,12 @@ export async function GET(request: NextRequest) {
 
     const targetItems = itemCode ? [itemCode] : allInventoryCodes;
 
-    // 2. Fetch existing records from inventory_consumption_history (Strictly >= CUTOFF_DATE)
+    // 2. Fetch existing records from inventory_consumption_history (Strictly >= CUTOFF_DATE; >= P12_P13_START_DATE for P12/P13)
+    const queryMinDate = isP12OrP13(itemCode) ? P12_P13_START_DATE : CUTOFF_DATE;
     let query = supabase
       .from('inventory_consumption_history')
       .select('id, item_code, target_date, balance_before, quantity_consumed, balance_after, created_at')
-      .gte('target_date', CUTOFF_DATE)
+      .gte('target_date', queryMinDate)
       .order('target_date', { ascending: false })
       .order('id', { ascending: false });
 
@@ -147,7 +166,8 @@ export async function GET(request: NextRequest) {
         balance_after: Number(row.balance_after ?? 0),
         created_at: row.created_at,
       }))
-      .filter((row) => isAdmin || !hiddenAdminCodes.has(row.item_code));
+      .filter((row) => isAdmin || !hiddenAdminCodes.has(row.item_code))
+      .filter((row) => !isP12OrP13(row.item_code) || row.target_date >= P12_P13_START_DATE);
 
     const existingMap = new Map<string, HistoryRow>();
     for (const r of existingRows) {
@@ -177,7 +197,9 @@ export async function GET(request: NextRequest) {
     const missingDates = new Set<string>();
 
     for (const code of targetItems) {
+      const itemMinDate = isP12OrP13(code) ? P12_P13_START_DATE : CUTOFF_DATE;
       for (const date of chainDates) {
+        if (date < itemMinDate) continue;
         const key = `${code}__${date}`;
         if (!existingMap.has(key)) {
           missingDates.add(date);
@@ -190,17 +212,21 @@ export async function GET(request: NextRequest) {
     const liveStatsByDate = await computeLiveConsumptionStatsForDates(supabase, validMissingDates);
 
     // 6. Build unified rows per item with backward balance chaining
-    // HALTS STRICTLY at CUTOFF_DATE ('2026-11-07')
+    // HALTS STRICTLY at CUTOFF_DATE ('2026-11-07') for P1-P11, and P12_P13_START_DATE ('2026-12-19') for P12 & P13
     const allFinalRows: HistoryRow[] = [];
 
     for (const code of targetItems) {
-      // Sort dates descending (newest first, down to CUTOFF_DATE)
-      const descDates = [...chainDates].filter((d) => d >= CUTOFF_DATE).sort().reverse();
-      let anchor = stockByItem.get(code) ?? 0;
+      const p12OrP13 = isP12OrP13(code);
+      const itemCutoff = p12OrP13 ? P12_P13_START_DATE : CUTOFF_DATE;
+      // Sort dates descending (newest first, down to itemCutoff)
+      const descDates = [...chainDates].filter((d) => d >= itemCutoff).sort().reverse();
+      let anchor = p12OrP13
+        ? (productionStockByItem.get(code) ?? 0)
+        : (stockByItem.get(code) ?? 0);
 
       for (const date of descDates) {
-        // Enforce hard cutoff guard: NEVER calculate or process any date before 2026-11-07
-        if (date < CUTOFF_DATE) {
+        // Enforce hard cutoff guard
+        if (date < itemCutoff) {
           break;
         }
 
@@ -211,11 +237,19 @@ export async function GET(request: NextRequest) {
           allFinalRows.push(existing);
           anchor = Number(existing.balance_before ?? anchor);
         } else {
-          // Calculate dynamically on-the-fly (staging is_admin_only items remain 0 until activated)
+          // Calculate dynamically on-the-fly
           const stats = liveStatsByDate.get(date);
           let dynamicConsumed = 0;
-          if (!hiddenAdminCodes.has(code) && stats) {
-            if (code === 'P8' || code === 'P12') {
+          if (p12OrP13) {
+            if (stats) {
+              if (code === 'P12') {
+                dynamicConsumed = stats.bagsCount || 0;
+              } else if (code === 'P13') {
+                dynamicConsumed = Math.round(stats.boqMealsCount || 0);
+              }
+            }
+          } else if (!hiddenAdminCodes.has(code) && stats) {
+            if (code === 'P8') {
               dynamicConsumed = stats.bagsCount || 0;
             } else if (code === 'P7') {
               dynamicConsumed = stats.cutleryCount || 0;
@@ -240,9 +274,10 @@ export async function GET(request: NextRequest) {
       }
     }
 
-    // 7. Filter by requested date range, guaranteeing no date < CUTOFF_DATE is returned
+    // 7. Filter by requested date range, guaranteeing no date < CUTOFF_DATE (or < P12_P13_START_DATE for P12/P13) is returned
     const filteredRows = allFinalRows.filter((r) => {
       if (r.target_date < CUTOFF_DATE) return false;
+      if (isP12OrP13(r.item_code) && r.target_date < P12_P13_START_DATE) return false;
       if (r.target_date < effectiveStartDate) return false;
       if (rawEndDate && r.target_date > rawEndDate) return false;
       return true;
