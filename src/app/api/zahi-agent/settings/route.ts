@@ -4,6 +4,7 @@ import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { isAdminRole } from '@/lib/permissions';
 import {
+  isZahiAgentReadOnly,
   normalizeAutonomyLevel,
   sanitizePendingActionForClient,
   type PendingActionRecord,
@@ -116,6 +117,7 @@ export async function GET() {
 
     return NextResponse.json({
       success: true,
+      readOnly: isZahiAgentReadOnly(),
       settings: sanitizeSettingsRow(resolvedSettings as Record<string, unknown> | null),
       latestAction: scopedLatestAction
         ? sanitizePendingActionForClient(scopedLatestAction)

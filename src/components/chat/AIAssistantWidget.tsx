@@ -120,6 +120,7 @@ export default function AIAssistantWidget() {
   const [isListening, setIsListening] = useState(false);
   const [attachedFile, setAttachedFile] = useState<AttachedDocument | null>(null);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [isReadOnlyMode, setIsReadOnlyMode] = useState<boolean>(true);
   const [messages, setMessages] = useState<UnifiedAgentMessage[]>([]);
 
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
@@ -137,6 +138,9 @@ export default function AIAssistantWidget() {
       const json = await res.json().catch(() => ({}));
       if (res.ok && json?.success && Array.isArray(json.messages) && !inFlightRef.current) {
         hasLoadedHistoryRef.current = true;
+        if (typeof json.readOnly === 'boolean') {
+          setIsReadOnlyMode(json.readOnly);
+        }
         setMessages(json.messages);
       }
     } catch {
@@ -522,11 +526,17 @@ export default function AIAssistantWidget() {
               <Bot className="w-5 h-5 text-teal-200" />
             </div>
             <div>
-              <h3 className="font-extrabold text-sm tracking-wide flex items-center gap-2 text-white">
+              <h3 className="font-extrabold text-sm tracking-wide flex items-center gap-2 text-white flex-wrap">
                 <span>Zahi Agent</span>
-                <span className="text-[10px] bg-teal-500/20 border border-teal-300/40 text-teal-200 px-2 py-0.5 rounded-full font-bold">
-                  LIVE SYNC
-                </span>
+                {isReadOnlyMode ? (
+                  <span className="text-[10px] bg-amber-500/20 border border-amber-300/40 text-amber-200 px-2 py-0.5 rounded-full font-bold">
+                    وضع القراءة والتحليل فقط (Read-Only)
+                  </span>
+                ) : (
+                  <span className="text-[10px] bg-teal-500/20 border border-teal-300/40 text-teal-200 px-2 py-0.5 rounded-full font-bold">
+                    LIVE SYNC
+                  </span>
+                )}
               </h3>
               <p className="text-xs text-white/70 flex items-center gap-1.5 mt-0.5 font-medium">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shadow-[0_0_8px_#10b981]" />
@@ -639,8 +649,8 @@ export default function AIAssistantWidget() {
                     {renderFormattedChatText(toEnglishDigits(msg.content))}
                   </div>
 
-                  {/* Interactive Approval Buttons Inside Web Chat Bubble */}
-                  {isPendingAction && msg.pending_action_id && (
+                  {/* Interactive Approval Buttons Inside Web Chat Bubble (Hidden in Read-Only Mode) */}
+                  {!isReadOnlyMode && isPendingAction && msg.pending_action_id && (
                     <div className="pt-2 border-t border-white/15 flex items-center gap-2">
                       <button
                         type="button"

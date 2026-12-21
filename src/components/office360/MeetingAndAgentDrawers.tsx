@@ -54,7 +54,14 @@ export function ZahiAgentOfficeDrawer({
   onClose: () => void;
 }) {
   const [logoFailed, setLogoFailed] = useState(false);
-  const modeMeta = AUTONOMY_META[zahiAgent.autonomy_level] || AUTONOMY_META.semi_auto;
+  const isReadOnly = zahiAgent.read_only !== false;
+  const modeMeta = isReadOnly
+    ? {
+        label: "وضع القراءة والتحليل فقط (Read-Only)",
+        desc: "يقرأ البيانات الحية ويقدم التحليلات والتوصيات فقط دون تنفيذ أي تعديلات تلقائية",
+        badgeClass: "bg-amber-500/15 border-amber-400/40 text-amber-200",
+      }
+    : AUTONOMY_META[zahiAgent.autonomy_level] || AUTONOMY_META.semi_auto;
 
   return (
     <div

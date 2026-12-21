@@ -6,7 +6,7 @@ import {
   loadZahiAgentSettings,
   runZahiAgentTurn,
 } from '@/lib/zahiAgentServer';
-import type { AgentImageAttachment } from '@/lib/zahiAgentTypes';
+import { isZahiAgentReadOnly, type AgentImageAttachment } from '@/lib/zahiAgentTypes';
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -83,6 +83,7 @@ export async function GET() {
 
     return NextResponse.json({
       success: true,
+      readOnly: isZahiAgentReadOnly(),
       messages,
       settings,
     });

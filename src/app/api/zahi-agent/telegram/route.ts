@@ -1,7 +1,16 @@
 import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
-import type { AgentImageAttachment } from '@/lib/zahiAgentTypes';
+import {
+  isZahiAgentReadOnly,
+  ZAHI_AGENT_READ_ONLY_MESSAGE,
+  type AgentImageAttachment,
+} from '@/lib/zahiAgentTypes';
+import {
+  MAX_IMAGE_UPLOAD_BYTES,
+  MAX_PDF_UPLOAD_BYTES,
+  validateUploadedFileBuffer,
+} from '@/lib/fileUploadValidation';
 import {
   isTelegramCodeActive,
   toEnglishDigits,
@@ -12,9 +21,7 @@ import {
   runZahiAgentTurn,
 } from '@/lib/zahiAgentServer';
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const TELEGRAM_MESSAGE_LIMIT = 4000;
 
 const MSG_VOICE_FAILED =
@@ -117,7 +124,9 @@ function isWebhookAuthorized(req: Request): boolean {
 function normalizeImageMimeType(rawMime?: string | null, filePath?: string | null): string | null {
   const lowerMime = String(rawMime || '').trim().toLowerCase();
   if (lowerMime === 'image/jpg') return 'image/jpeg';
-  if (ALLOWED_IMAGE_MIME_TYPES.has(lowerMime)) return lowerMime;
+  if (lowerMime === 'image/jpeg' || lowerMime === 'image/png' || lowerMime === 'image/webp') {
+    return lowerMime;
+  }
 
   const lowerPath = String(filePath || '').trim().toLowerCase();
   if (lowerPath.endsWith('.png')) return 'image/png';
@@ -191,6 +200,22 @@ async function sendTelegramChatAction(botToken: string, chatId: number, action: 
   });
 }
 
+function formatTelegramHtml(rawText: string): string {
+  const escaped = rawText
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  return escaped
+    .replace(/\*\*([^*\n]+?)\*\*/g, '<b>$1</b>')
+    .replace(/`([^`\n]+?)`/g, '<code>$1</code>');
+}
+
+function stripRawMarkdownForPlainText(rawText: string): string {
+  return rawText
+    .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
+    .replace(/`([^`\n]+?)`/g, '$1');
+}
+
 async function sendTelegramMessage(
   botToken: string,
   chatId: number,
@@ -200,14 +225,26 @@ async function sendTelegramMessage(
   const chunks = splitTelegramText(text);
   for (let i = 0; i < chunks.length; i += 1) {
     const isLast = i === chunks.length - 1;
-    const payload: Record<string, unknown> = {
+    const htmlPayload: Record<string, unknown> = {
       chat_id: chatId,
-      text: chunks[i],
+      text: formatTelegramHtml(chunks[i]),
+      parse_mode: 'HTML',
     };
     if (isLast && inlineKeyboard && inlineKeyboard.length > 0) {
-      payload.reply_markup = { inline_keyboard: inlineKeyboard };
+      htmlPayload.reply_markup = { inline_keyboard: inlineKeyboard };
     }
-    await callTelegramApi(botToken, 'sendMessage', payload);
+    const res = await callTelegramApi(botToken, 'sendMessage', htmlPayload);
+    if (!res.ok) {
+      // Automatic fallback to clean plain text if Telegram rejects HTML formatting
+      const plainPayload: Record<string, unknown> = {
+        chat_id: chatId,
+        text: stripRawMarkdownForPlainText(chunks[i]),
+      };
+      if (isLast && inlineKeyboard && inlineKeyboard.length > 0) {
+        plainPayload.reply_markup = { inline_keyboard: inlineKeyboard };
+      }
+      await callTelegramApi(botToken, 'sendMessage', plainPayload);
+    }
   }
 }
 
@@ -249,7 +286,7 @@ async function downloadTelegramFileById(params: {
   return { buffer, filePath };
 }
 
-async function downloadTelegramImageAttachment(params: {
+async function downloadTelegramMediaAttachment(params: {
   botToken: string;
   fileId: string;
   declaredMimeType?: string | null;
@@ -257,36 +294,49 @@ async function downloadTelegramImageAttachment(params: {
   fallbackFileName?: string;
 }): Promise<{ attachment?: AgentImageAttachment; buffer?: Buffer; error?: string }> {
   const { botToken, fileId, declaredMimeType, declaredFileSize, fallbackFileName } = params;
+  const isPdfDeclared =
+    String(declaredMimeType || '').trim().toLowerCase() === 'application/pdf' ||
+    String(fallbackFileName || '').trim().toLowerCase().endsWith('.pdf');
+  const maxBytes = isPdfDeclared ? MAX_PDF_UPLOAD_BYTES : MAX_IMAGE_UPLOAD_BYTES;
 
   const dl = await downloadTelegramFileById({
     botToken,
     fileId,
-    maxBytes: MAX_IMAGE_BYTES,
+    maxBytes,
     declaredFileSize,
   });
 
   if (dl.error === 'SIZE_LIMIT') {
-    return { error: 'حجم الصورة يتجاوز الحد الأقصى المسموح (5MB).' };
-  }
-  if (dl.error || !dl.buffer || !dl.filePath) {
-    return { error: 'تعذر تحميل الصورة من خوادم تيليجرام. يرجى إعادة إرسالها.' };
-  }
-
-  const mimeType =
-    normalizeImageMimeType(declaredMimeType, dl.filePath) ||
-    (declaredMimeType ? null : 'image/jpeg');
-
-  if (!mimeType || !ALLOWED_IMAGE_MIME_TYPES.has(mimeType)) {
     return {
-      error: 'صيغة الملف غير مدعومة. يرجى إرسال صورة بصيغة JPG أو PNG أو WEBP (بحد أقصى 5MB).',
+      error: isPdfDeclared
+        ? 'حجم ملف PDF يتجاوز الحد الأقصى المسموح (10MB).'
+        : 'حجم الصورة يتجاوز الحد الأقصى المسموح (5MB).',
     };
   }
+  if (dl.error || !dl.buffer || !dl.filePath) {
+    return { error: 'تعذر تحميل الملف من خوادم تيليجرام. يرجى إعادة إرساله.' };
+  }
 
-  const baseName = fallbackFileName || dl.filePath.split('/').pop() || `telegram-${Date.now()}.jpg`;
+  const candidateMime =
+    isPdfDeclared
+      ? 'application/pdf'
+      : normalizeImageMimeType(declaredMimeType, dl.filePath) ||
+        (declaredMimeType ? String(declaredMimeType).trim().toLowerCase() : 'image/jpeg');
+
+  const baseName =
+    fallbackFileName ||
+    dl.filePath.split('/').pop() ||
+    `telegram-${Date.now()}.${isPdfDeclared ? 'pdf' : 'jpg'}`;
+
+  const validation = validateUploadedFileBuffer(dl.buffer, candidateMime, baseName);
+  if (!validation.ok) {
+    return { error: validation.error };
+  }
+
   return {
     buffer: dl.buffer,
     attachment: {
-      mimeType,
+      mimeType: validation.mimeType,
       base64Data: dl.buffer.toString('base64'),
       name: baseName,
     },
@@ -388,11 +438,13 @@ async function uploadTelegramImageBestEffort(
 ): Promise<string | null> {
   try {
     const ext =
-      attachment.mimeType === 'image/png'
-        ? 'png'
-        : attachment.mimeType === 'image/webp'
-        ? 'webp'
-        : 'jpg';
+      attachment.mimeType === 'application/pdf'
+        ? 'pdf'
+        : attachment.mimeType === 'image/png'
+          ? 'png'
+          : attachment.mimeType === 'image/webp'
+            ? 'webp'
+            : 'jpg';
     const rawName = String(attachment.name || `telegram.${ext}`)
       .replace(/[^a-zA-Z0-9._-]/g, '_')
       .slice(0, 60);
@@ -529,6 +581,25 @@ async function handleCallbackQuery(params: {
   const { supabaseAdmin, botToken, callbackQuery } = params;
   const chatId = callbackQuery.message?.chat?.id ?? callbackQuery.from?.id;
 
+  if (isZahiAgentReadOnly()) {
+    await callTelegramApi(botToken, 'answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: 'وضع القراءة والتحليل فقط (Read-Only) مفعّل حالياً.',
+      show_alert: true,
+    });
+    if (chatId && callbackQuery.message?.message_id) {
+      await callTelegramApi(botToken, 'editMessageReplyMarkup', {
+        chat_id: chatId,
+        message_id: callbackQuery.message.message_id,
+        reply_markup: { inline_keyboard: [] },
+      });
+    }
+    if (chatId) {
+      await sendTelegramMessage(botToken, chatId, ZAHI_AGENT_READ_ONLY_MESSAGE);
+    }
+    return;
+  }
+
   await callTelegramApi(botToken, 'answerCallbackQuery', {
     callback_query_id: callbackQuery.id,
     text: 'جاري المعالجة...',
@@ -536,7 +607,11 @@ async function handleCallbackQuery(params: {
 
   if (!chatId) return;
 
-  const user = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+  const user = await getAgentUserByTelegramChatId(
+    supabaseAdmin,
+    chatId,
+    callbackQuery.from?.username
+  );
   if (!user || (!user.isAdmin && !user.permissions.includes('telegram_bot'))) {
     await sendTelegramMessage(botToken, chatId, MSG_PERMISSION_DENIED);
     return;
@@ -679,7 +754,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true });
     }
 
-    const user = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+    const user = await getAgentUserByTelegramChatId(
+      supabaseAdmin,
+      chatId,
+      message.from?.username
+    );
     if (!user) {
       await sendTelegramMessage(
         botToken,
@@ -715,7 +794,7 @@ export async function POST(req: Request) {
 
     if (Array.isArray(message.photo) && message.photo.length > 0) {
       const bestPhoto = message.photo[message.photo.length - 1];
-      const downloaded = await downloadTelegramImageAttachment({
+      const downloaded = await downloadTelegramMediaAttachment({
         botToken,
         fileId: bestPhoto.file_id,
         declaredFileSize: bestPhoto.file_size,
@@ -739,6 +818,9 @@ export async function POST(req: Request) {
       images.push(downloaded.attachment);
     } else if (message.document) {
       const docMime = String(message.document.mime_type || '').trim().toLowerCase();
+      const docNameLower = String(message.document.file_name || '').trim().toLowerCase();
+      const isDocPdf = docMime === 'application/pdf' || docNameLower.endsWith('.pdf');
+      const isDocImage = docMime.startsWith('image/');
       if (docMime.startsWith('audio/')) {
         await sendTelegramChatAction(botToken, chatId, 'typing');
         const transcribed = await transcribeTelegramAudio({
@@ -750,18 +832,18 @@ export async function POST(req: Request) {
           return NextResponse.json({ ok: true });
         }
         voiceTranscript = transcribed;
-      } else if (!docMime.startsWith('image/')) {
+      } else if (!isDocImage && !isDocPdf) {
         await sendTelegramMessage(
           botToken,
           chatId,
-          'يدعم البوت حالياً الرسائل النصية والصوتية والصور (JPG / PNG / WEBP بحد أقصى 5MB). يرجى إرسال سؤالك أو صورة الفاتورة أو الإيصال.'
+          'يدعم البوت حالياً الرسائل النصية والصوتية والصور (JPG / PNG / WEBP بحد أقصى 5MB) وملفات PDF (بحد أقصى 10MB).'
         );
         return NextResponse.json({ ok: true });
       } else {
-        const downloaded = await downloadTelegramImageAttachment({
+        const downloaded = await downloadTelegramMediaAttachment({
           botToken,
           fileId: message.document.file_id,
-          declaredMimeType: docMime,
+          declaredMimeType: isDocPdf ? 'application/pdf' : docMime,
           declaredFileSize: message.document.file_size,
           fallbackFileName: message.document.file_name,
         });
@@ -769,7 +851,7 @@ export async function POST(req: Request) {
           await sendTelegramMessage(
             botToken,
             chatId,
-            downloaded.error || 'تعذر قراءة ملف الصورة المرفق.'
+            downloaded.error || 'تعذر قراءة الملف المرفق.'
           );
           return NextResponse.json({ ok: true });
         }
@@ -814,20 +896,21 @@ export async function POST(req: Request) {
       attachmentUrl,
     });
 
-    const inlineKeyboard: TelegramInlineKeyboardButton[][] | undefined = turnResult.pendingAction
-      ? [
-          [
-            {
-              text: '✅ اعتماد وتنفيذ',
-              callback_data: `approve:${turnResult.pendingAction.id}`,
-            },
-            {
-              text: '❌ إلغاء',
-              callback_data: `cancel:${turnResult.pendingAction.id}`,
-            },
-          ],
-        ]
-      : undefined;
+    const inlineKeyboard: TelegramInlineKeyboardButton[][] | undefined =
+      !isZahiAgentReadOnly() && turnResult.pendingAction
+        ? [
+            [
+              {
+                text: '✅ اعتماد وتنفيذ',
+                callback_data: `approve:${turnResult.pendingAction.id}`,
+              },
+              {
+                text: '❌ إلغاء',
+                callback_data: `cancel:${turnResult.pendingAction.id}`,
+              },
+            ],
+          ]
+        : undefined;
 
     const finalTelegramReply = String(turnResult.reply || '').trim() || MSG_AMBIGUOUS;
     await sendTelegramMessage(botToken, chatId, finalTelegramReply, inlineKeyboard);

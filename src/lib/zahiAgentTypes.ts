@@ -1,5 +1,20 @@
 import { toEnglishDigits } from '@/lib/telegramLinking';
 
+/**
+ * Global Read-Only Mode guard for Zahi Agent.
+ * Defaults to `true` (Read-Only Analysis Mode) unless `ZAHI_AGENT_READ_ONLY="false"` is explicitly set.
+ */
+export function isZahiAgentReadOnly(): boolean {
+  return process.env.ZAHI_AGENT_READ_ONLY !== 'false';
+}
+
+export const IS_ZAHI_AGENT_READ_ONLY = isZahiAgentReadOnly();
+
+export const ZAHI_AGENT_READ_ONLY_LABEL_AR = 'وضع القراءة والتحليل فقط (Read-Only)';
+
+export const ZAHI_AGENT_READ_ONLY_MESSAGE =
+  '🔒 الوكيل الذكي يعمل حالياً في وضع القراءة والتحليل فقط (Read-Only) — تنفيذ الإجراءات والتعديلات معطّل مؤقتاً.';
+
 export type AutonomyLevel = 'copilot' | 'semi_auto' | 'full_auto';
 
 export interface AgentImageAttachment {

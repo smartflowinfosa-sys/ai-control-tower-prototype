@@ -16,8 +16,10 @@ import { isMissingColumnSupabaseError, toEnglishDigits } from '@/lib/telegramLin
 import { OFFICE_360_DEPARTMENTS, resolveUserDepartment } from '@/lib/office360';
 import { CARTON_SIZES } from '@/constants/inventoryCodes';
 import {
+  isZahiAgentReadOnly,
   normalizeAutonomyLevel,
   sanitizePendingActionForClient,
+  ZAHI_AGENT_READ_ONLY_MESSAGE,
   type AgentImageAttachment,
   type PendingActionRecord,
   type UnifiedAgentMessage,
@@ -320,7 +322,8 @@ export async function getAuthenticatedAgentUser(): Promise<AuthenticatedAgentUse
 
 export async function getAgentUserByTelegramChatId(
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
-  chatId: number
+  chatId: number,
+  telegramUsername?: string | null
 ): Promise<AuthenticatedAgentUser | null> {
   if (!Number.isFinite(chatId) || chatId <= 0) return null;
   let userRow = await fetchAgentUserRowByFilter(supabaseAdmin, { telegramChatId: chatId });
@@ -336,6 +339,22 @@ export async function getAgentUserByTelegramChatId(
         () => ({ data: null })
       );
     userRow = (data as unknown as Record<string, unknown>) || null;
+  }
+  if (!userRow && telegramUsername && telegramUsername.trim()) {
+    // Compatibility fallback for existing users linked via telegram_username
+    const cleanHandle = telegramUsername.replace(/^@+/, '').trim();
+    if (cleanHandle) {
+      const { data } = await supabaseAdmin
+        .from('app_users')
+        .select('id, username, role, name_ar, name_en, permissions, allowed_sections, telegram_chat_id, telegram_username, job_title, email')
+        .ilike('telegram_username', cleanHandle)
+        .maybeSingle()
+        .then(
+          (r) => r,
+          () => ({ data: null })
+        );
+      userRow = (data as unknown as Record<string, unknown>) || null;
+    }
   }
   if (!userRow) return null;
   return mapUserRowToAgentUser(userRow);
@@ -1490,6 +1509,14 @@ export async function executePendingActionViaRpc(
   action: PendingActionRecord,
   executor: AuthenticatedAgentUser
 ): Promise<{ success: boolean; message: string; status: 'executed' | 'failed' }> {
+  if (isZahiAgentReadOnly()) {
+    return {
+      success: false,
+      status: 'failed',
+      message: ZAHI_AGENT_READ_ONLY_MESSAGE,
+    };
+  }
+
   if (!canUserExecuteActionType(executor, action.action_type)) {
     return {
       success: false,
@@ -1938,7 +1965,7 @@ function buildDeterministicLiveReply(
     }
     if (inv.critical_shortages_count === 0) {
       return {
-        reply: 'أمور المخزون طيبة طال عمرك، حالياً عندنا 0 نواقص حرجة وكل الأصناف فوق حد إعادة الطلب.',
+        reply: 'وضع المخزون مستقر حالياً، يوجد 0 نواقص حرجة وجميع الأصناف فوق حد إعادة الطلب.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -1952,7 +1979,7 @@ function buildDeterministicLiveReply(
       .join('\n');
     return {
       reply: toEnglishDigits(
-        `عندنا حالياً **${inv.critical_shortages_count}** أصناف واصلة لحد إعادة الطلب:\n${lines}\n\nتبي أجهز لك أمر شراء توريد لأي صنف منهم؟`
+        `يوجد حالياً **${inv.critical_shortages_count}** أصناف وصلت لحد إعادة الطلب:\n${lines}`
       ),
       proposed_action: null,
       learned_rule: null,
@@ -1969,7 +1996,7 @@ function buildDeterministicLiveReply(
     }
     if (sup.total_open_dues_sar <= 0) {
       return {
-        reply: 'كل أمور الموردين مسددة طال عمرك، إجمالي المستحقات المفتوحة حالياً **0 ر.س**.',
+        reply: 'جميع مستحقات الموردين مسددة حالياً، وإجمالي المستحقات المفتوحة **0 ر.س**.',
         proposed_action: null,
         learned_rule: null,
       };
@@ -2083,9 +2110,10 @@ export async function generateZahiAgentResponse(params: {
     });
   }
 
+  const readOnlyActive = isZahiAgentReadOnly();
   const hasAnyAttachment = normalizedAttachments.length > 0 || Boolean(attachment?.url);
   const allowActionParser =
-    !isAdminCorrection && shouldAllowActionParser(prompt, hasAnyAttachment);
+    !readOnlyActive && !isAdminCorrection && shouldAllowActionParser(prompt, hasAnyAttachment);
 
   let sopsList = params.sops;
   let lessonsList = params.lessons;
@@ -2146,13 +2174,16 @@ export async function generateZahiAgentResponse(params: {
     )?.inventory?.consumption_analytics?.itemized_consumption_markdown || ''
   ).trim();
 
-  const systemPrompt = `أنت **Zahi Agent**، المساعد التشغيلي الذكي لبرج مراقبة مطاعم زاهي (Zahi Control Tower).
+  const systemPrompt = `أنت **Zahi Agent**، المساعد التشغيلي والتحليلي الذكي لبرج مراقبة مطاعم زاهي (Zahi Control Tower).
 المستخدم الحالي الذي يخاطبك الآن: **${user.displayName}** (المسمى: ${user.jobTitle || user.role} | الدور: ${user.role} | اسم الدخول: @${user.username}).
-خاطب المستخدم دائماً باحترام وباسمه الحقيقي (${user.displayName}) وبأسلوب سعودي راقٍ وقريب.
+خاطب المستخدم دائماً باحترام وباسمه الحقيقي (${user.displayName}) بنبرة تنفيذية مهنية واضحة ومختصرة.
 
-فهم اللهجة السعودية والشخصية:
-- افهم تماماً اللهجة السعودية العامية والمصطلحات التشغيلية في المطاعم والمستودعات (مثل: "وش صار"، "كم باقي"، "نبي نطلب"، "عربون"، "آجل"، "شيك لي"، "اعتمد"، "كرتون"، "حبة"، "وش النواقص"، "بكم").
-- أجب دائماً بلغة عربية سعودية واضحة ومهنية ومختصرة، مع كتابة جميع الأرقام والمبالغ والتواريخ بالأرقام الإنجليزية القياسية (0-9) فقط.
+الشخصية والأسلوب المهني والتفكير المنطقي:
+- افهم تماماً اللهجة السعودية العامية والمصطلحات التشغيلية في المطاعم والمستودعات (مثل: "وش صار"، "كم باقي"، "عربون"، "آجل"، "شيك لي"، "كرتون"، "حبة"، "وش النواقص").
+- أجب بلغة عربية مهنية واضحة ومختصرة ومناسبة لبيئة العمل السعودية، مع كتابة جميع الأرقام والمبالغ والتواريخ بالأرقام الإنجليزية القياسية (0-9) فقط.
+- **ممنوع تكرار العبارات العامية المبتذلة** مثل "يا طال عمرك" أو "طال عمرك" — حافظ على أسلوب تنفيذي محترم ومباشر.
+- **التحقق المنطقي قبل الإجابة (Rational Pushback):** قبل الإجابة على أي سؤال، راجع منطق الفرضية التي يطرحها المستخدم وقارنها بالبيانات الحية والمنطق التشغيلي. إذا كان السؤال غير منطقي أو متناقضاً أو مستحيلاً حسابياً أو مبنياً على صنف/تاريخ غير موجود أو افتراض تشغيلي خاطئ، **لا توافق المستخدم مجاملةً ولا تختلق إجابة** — وضّح له بهدوء ومهنية لماذا الفرضية غير منطقية أو غير مدعومة بالبيانات الحية مع ذكر الأرقام الفعلية.
+- **منع الاختلاق (Zero Fabrication):** لا تخمّن أي أرقام ناقصة ولا تخترع بيانات مستقبلية أو اشتراكات أو توقعات غير مربوطة بالنظام بعد؛ اذكر بوضوح ما هو موجود في البيانات الحية وما هو غير متاح حالياً في النظام.
 
 دليل فريق العمل وصلاحياتهم (من app_users):
 ${staffSummaryText}
@@ -2179,13 +2210,20 @@ ${itemizedConsumptionMarkdown}
 1. استفسارات القراءة والتحديث والتحليل (Read / Refresh / Analysis):
    - أجب على السؤال المطلوب بدقة واختصار بلغة عربية طبيعية واضحة: لا تسرد كامل قائمة المخزون إذا سأل المستخدم عن أصناف محددة (مثل P1 أو P7 أو P8)، ولا تُسرّب أبداً نصوصاً برمجية أو تشخيصية خام مثل \`target_date = ...\` أو أسماء حقول JSON داخل الرد.
    - عند الحديث عن أرصدة المخزون، فرّق بوضوح بين مستويي المخزون في زاهي: **المستودع الرئيسي** (\`main_stock\`)، و**مخزون الإنتاج** (\`production_stock\` — والذي قد يكون سالباً بشكل طبيعي عند خصم الاستهلاك اليومي قبل تنفيذ تحويل كراتين من المستودع الرئيسي)، و**الإجمالي الكلي** (\`current_stock\`).
-   - في الأسئلة التحليلية والمقارنات (مثل مقارنة الأصناف الناقصة وتحديد الأخطر والأولوية)، قدّم تحليلاً عملياً حقيقياً يوازن بين مقدار العجز مقارنة بحد إعادة الطلب، ومعدل الاستهلاك / أيام التغطية، والمخاطر التشغيلية على التغليف والتوصيل استناداً إلى البيانات الحية المتوفرة.
+   - في الأسئلة التحليلية والمقارنات (مثل مقارنة الأصناف الناقصة وتحديد الأخطر والأولوية)، قدّم تحليلاً عملياً حقيقياً يوازن بين مقدار العجز مقارنة بحد إعادة الطلب والمخاطر التشغيلية على التغليف والتوصيل استناداً إلى البيانات الحية المتوفرة فقط.
    - أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بوضوح بالعبارة: "⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام."
    - إذا طلب المستخدم تحديث معلوماتك أو إعادة الفحص ("حدث معلوماتك"، "شيك مرة ثانية"، "تأكد من النظام"، "اعرض البيانات المحدثة")، اعتمد البيانات الحية المجلوبة تواً من Supabase بتوقيت الرياض ولخّص أحدث حالة بدون أخطاء وبدون إنشاء أي إجراء تغييري (\`"proposed_action": null\`).
-   - إذا كانت الرسالة غامضة أو غير مفهومة، لا تصمت أبداً؛ اطلب التوضيح بعبارة واضحة مثل: "❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟"
-2. بوابة الاعتماد الصارمة لأي تعديل (Write-Approval Gate):
+   - إذا كانت الرسالة غامضة أو غير مفهومة، لا تصمت أبداً؛ اطلب التوضيح بعبارة واضحة مثل: "❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم مقارنة أصناف في المخزون؟"
+2. ${
+    readOnlyActive
+      ? `وضع القراءة والتحليل فقط (STRICT READ-ONLY MODE — مفعّل حالياً):
+   - أنت تعمل حالياً في **وضع القراءة والتحليل فقط (Read-Only)**. يُمنع منعاً باتاً تنفيذ أو اقتراح تنفيذ أي إجراء تغييري (لا إنشاء أمر شراء، لا تعديل مخزون، لا تحويل داخلي، لا تسجيل أو اعتماد دفعات، لا إنشاء تذاكر، لا إنشاء مستخدمين).
+   - **لا تعرض أبداً تنفيذ إجراءات** في نهاية ردك (ممنوع تماماً عبارات مثل "تبي أجهز أمر شراء؟" أو "هل تعتمد سداد؟" أو "أجهز لك الطلب؟").
+   - إذا طلب المستخدم منك تنفيذ إجراء أو تعديل أو سداد، قدّم له التحليل أو الأرقام المطلوبة بوضوح، ثم وضّح له بأدب أن الوكيل يعمل حالياً في **وضع القراءة والتحليل فقط (Read-Only)** وأن تنفيذ الإجراءات معطّل مؤقتاً، واجعل \`"proposed_action": null\` دائماً.`
+      : `بوابة الاعتماد الصارمة لأي تعديل (Write-Approval Gate):
    - يُمنع منعاً باتاً تعديل قاعدة البيانات أو تنفيذ أي إجراء تغييري مباشرة دون موافقة صريحة من المستخدم!
-   - عند وجود طلب إنشاء أو تعديل فعلي (أمر شراء، دفعة مالية، تعديل مخزون، تحويل داخلي، إسناد مهمة، تفعيل ظهور صنف، أو إنشاء مستخدم للادمن فقط)، جهّز الحقل \`proposed_action\` بالبيانات الدقيقة، ولخّص التفاصيل بوضوح في \`reply\` (بما في ذلك نوع الدفع لأمر الشراء: \`سداد كامل\` أو \`عربون + جدولة دفعات\` أو \`آجل\`، ونافذة الاستلام: \`3:00 PM - 10:00 PM KSA\`)، واختم بالسؤال الصريح: **"هل تعتمد تنفيذ هذا الإجراء؟"**
+   - عند وجود طلب إنشاء أو تعديل فعلي (أمر شراء، دفعة مالية، تعديل مخزون، تحويل داخلي، إسناد مهمة، تفعيل ظهور صنف، أو إنشاء مستخدم للادمن فقط)، جهّز الحقل \`proposed_action\` بالبيانات الدقيقة، ولخّص التفاصيل بوضوح في \`reply\` (بما في ذلك نوع الدفع لأمر الشراء: \`سداد كامل\` أو \`عربون + جدولة دفعات\` أو \`آجل\`، ونافذة الاستلام: \`3:00 PM - 10:00 PM KSA\`)، واختم بالسؤال الصريح: **"هل تعتمد تنفيذ هذا الإجراء؟"**`
+  }
 3. قاعدة صارمة لذكر كميات استهلاك التغليف بالأرقام (P1–P13):
    - When the user asks about consumption for a date, you MUST list the exact numeric quantities for every consumed packaging item (\`P1\`–\`P13\`) from the provided calculated table (e.g. السليف P6، الأكياس P8، صحن السلطة P4، أدوات المائدة P7، إلخ) along with remaining stock (\`current_stock\`) and exact \`data_source\` (\`سجل الخصم المجدول\` أو \`حساب مباشر من فواتير تكرار\`). NEVER give generic advice to check BOM manually or say you cannot compute it.
    - If total consumption for that date is genuinely \`0\` (e.g., Friday delivery / Wednesday prep off-day or no orders uploaded yet), state explicitly: \`لا توجد طلبات أو استهلاك مسجل ليوم YYYY-MM-DD (الكمية 0)\`.
@@ -2532,12 +2570,13 @@ export async function runZahiAgentTurn(params: {
   });
 
   // 2. Load RBAC context (with staff directory & Riyadh live/scheduled consumption history), settings, messages, SOPs & Lessons
+  const readOnlyActive = isZahiAgentReadOnly();
   const isAdminCorrection = user.isAdmin && detectAdminCorrectionIntent(cleanPrompt);
   const hasAttachment = Boolean(
     (Array.isArray(images) && images.length > 0) || attachment?.base64 || resolvedAttachmentUrl
   );
   const allowActionParser =
-    !isAdminCorrection && shouldAllowActionParser(cleanPrompt, hasAttachment);
+    !readOnlyActive && !isAdminCorrection && shouldAllowActionParser(cleanPrompt, hasAttachment);
   const riyadhCtx = getRiyadhDateContext();
   const isRefreshPrompt = isRefreshOrRequeryPrompt(cleanPrompt);
 
@@ -2612,8 +2651,8 @@ export async function runZahiAgentTurn(params: {
     }
   }
 
-  // 4. Strict Write-Approval Gate: NEVER mutate database directly without explicit user confirmation
-  if (llmResult.proposed_action && allowActionParser) {
+  // 4. Strict Write-Approval Gate (completely bypassed & blocked in Read-Only mode)
+  if (!readOnlyActive && llmResult.proposed_action && allowActionParser) {
     const proposed = llmResult.proposed_action;
 
     if (!canUserExecuteActionType(user, proposed.action_type)) {
@@ -2795,11 +2834,12 @@ export async function runZahiAgentTurn(params: {
 
   return {
     success: true,
+    readOnly: readOnlyActive,
     provider: llmResult.provider,
     reply: finalReply,
     learnedLessonSaved,
     message: savedAgentMsg,
-    pendingAction: createdActionRecord,
+    pendingAction: readOnlyActive ? null : createdActionRecord,
     messages: refreshedMessages,
     settings,
   };
@@ -2822,6 +2862,15 @@ export async function handlePendingActionDecision(params: {
   message: string;
 }> {
   const { supabaseAdmin, actionId, decision, executor, channel } = params;
+
+  if (isZahiAgentReadOnly()) {
+    return {
+      httpStatus: 403,
+      success: false,
+      status: 'read_only',
+      message: ZAHI_AGENT_READ_ONLY_MESSAGE,
+    };
+  }
 
   const { data: actionRow, error: fetchErr } = await supabaseAdmin
     .from('telegram_pending_actions')

@@ -13,6 +13,7 @@ import { toEnglishDigits } from '@/lib/telegramLinking';
 import { sendHtmlEmail } from '@/lib/email';
 import {
   describePendingAction,
+  isZahiAgentReadOnly,
   normalizeAutonomyLevel,
   type PendingActionRecord,
 } from '@/lib/zahiAgentTypes';
@@ -495,6 +496,7 @@ export async function GET() {
     const settingsRow = agentSettingsRes.data as Record<string, unknown> | null;
     const zahiAgent: Office360ZahiAgentSummary = {
       autonomy_level: normalizeAutonomyLevel(settingsRow?.autonomy_level),
+      read_only: isZahiAgentReadOnly(),
       auto_approve_max_amount: Number(settingsRow?.auto_approve_max_amount ?? 1000),
       auto_approve_max_qty: Number(settingsRow?.auto_approve_max_qty ?? 50),
       executedCount: Number((agentCountRes as { count?: number | null })?.count ?? recentActions.length),

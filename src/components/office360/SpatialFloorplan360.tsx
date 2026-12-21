@@ -607,7 +607,9 @@ export default function SpatialFloorplan360({
 
                     <div className="flex items-center gap-2.5 flex-wrap mt-1.5 text-xs text-slate-300">
                       <span className="px-2.5 py-0.5 rounded-lg bg-white/[0.06] border border-white/15 font-bold text-teal-100 text-[11px]">
-                        {AUTONOMY_SHORT_LABELS[zahiAgent.autonomy_level]}
+                        {zahiAgent.read_only !== false
+                          ? "وضع القراءة والتحليل فقط (Read-Only)"
+                          : AUTONOMY_SHORT_LABELS[zahiAgent.autonomy_level]}
                       </span>
                       <span className="text-[11px] text-slate-300">
                         عمليات منفذة:{" "}

@@ -20,6 +20,7 @@ export default function AIAutonomyControl() {
   const [maxAmountInput, setMaxAmountInput] = useState<string>('1000');
   const [maxQtyInput, setMaxQtyInput] = useState<string>('50');
   const [latestAction, setLatestAction] = useState<PendingActionRecord | null>(null);
+  const [isReadOnlyMode, setIsReadOnlyMode] = useState<boolean>(true);
 
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isSaving, setIsSaving] = useState<boolean>(false);
@@ -52,6 +53,9 @@ export default function AIAutonomyControl() {
       const json = await res.json().catch(() => ({}));
       if (!res.ok || !json?.success) return;
 
+      if (typeof json.readOnly === 'boolean') {
+        setIsReadOnlyMode(json.readOnly);
+      }
       if (json.settings) {
         setLevel(normalizeAutonomyLevel(json.settings.autonomy_level));
         setMaxAmountInput(toEnglishDigits(String(json.settings.auto_approve_max_amount ?? 1000)));
@@ -117,6 +121,9 @@ export default function AIAutonomyControl() {
         throw new Error(json?.error || 'تعذر حفظ مستوى التحكم');
       }
 
+      if (typeof json.readOnly === 'boolean') {
+        setIsReadOnlyMode(json.readOnly);
+      }
       if (json.settings) {
         setLevel(normalizeAutonomyLevel(json.settings.autonomy_level));
         setMaxAmountInput(toEnglishDigits(String(json.settings.auto_approve_max_amount ?? 1000)));
@@ -183,11 +190,19 @@ export default function AIAutonomyControl() {
             )}
           </div>
           <p className="font-semibold text-slate-100 text-sm drop-shadow-sm">
-            {t('dashboard.currentMode')} {currentConfig.desc}
+            {isReadOnlyMode
+              ? 'الوضع الحالي: وضع القراءة والتحليل فقط (Read-Only) — تنفيذ الإجراءات معطّل مؤقتاً.'
+              : `${t('dashboard.currentMode')} ${currentConfig.desc}`}
           </p>
         </div>
 
-        {/* Animated Segmented Control Capsule */}
+        {/* Animated Segmented Control Capsule or Read-Only Lock Pill */}
+        {isReadOnlyMode ? (
+          <div className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-amber-500/15 border border-amber-400/40 text-amber-200 text-xs md:text-sm font-extrabold">
+            <Eye className="w-4 h-4 text-amber-300" />
+            <span>وضع القراءة والتحليل فقط (Read-Only)</span>
+          </div>
+        ) : (
         <div className="bg-white/[0.05] border border-white/[0.20] rounded-full p-1.5 flex relative flex-wrap sm:flex-nowrap gap-1">
           {(Object.keys(autonomyConfig) as AutonomyLevel[]).map((key) => {
             const isActive = level === key;
@@ -222,10 +237,11 @@ export default function AIAutonomyControl() {
             );
           })}
         </div>
+        )}
       </div>
 
       {/* Inline Semi-Auto Threshold Control */}
-      {level === 'semi_auto' && (
+      {!isReadOnlyMode && level === 'semi_auto' && (
         <div className="rounded-xl bg-white/[0.04] border border-white/15 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
           <div className="flex flex-wrap items-center gap-2 text-white/90 font-bold">
             <span>الحد التلقائي:</span>

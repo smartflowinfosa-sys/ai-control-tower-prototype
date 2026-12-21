@@ -62,6 +62,7 @@ export interface Office360AgentActionItem {
 
 export interface Office360ZahiAgentSummary {
   autonomy_level: 'copilot' | 'semi_auto' | 'full_auto';
+  read_only?: boolean;
   auto_approve_max_amount: number;
   auto_approve_max_qty: number;
   executedCount: number;
