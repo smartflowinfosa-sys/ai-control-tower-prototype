@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { Fragment, useState, useRef, useEffect, useCallback, type ReactNode } from 'react';
 import { usePathname } from 'next/navigation';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
@@ -82,6 +82,32 @@ function isPdfUrlOrMime(url: string | null | undefined, mime?: string): boolean 
   return /\.pdf($|\?)/i.test(url) || url.startsWith('data:application/pdf');
 }
 
+function renderFormattedChatText(text: string): ReactNode {
+  if (!text) return null;
+  const tokens = text.split(/(\*\*[^*\n]+?\*\*|`[^`\n]+?`)/g);
+  return tokens.map((token, idx) => {
+    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+      return (
+        <strong key={idx} className="font-extrabold text-white">
+          <bdi>{token.slice(2, -2)}</bdi>
+        </strong>
+      );
+    }
+    if (token.startsWith('`') && token.endsWith('`') && token.length > 2) {
+      return (
+        <code
+          key={idx}
+          dir="ltr"
+          className="inline-block px-1.5 py-0.5 mx-0.5 rounded bg-white/10 border border-white/15 text-[11px] font-mono text-teal-200"
+        >
+          {token.slice(1, -1)}
+        </code>
+      );
+    }
+    return <Fragment key={idx}>{token}</Fragment>;
+  });
+}
+
 export default function AIAssistantWidget() {
   const { isRtl } = useLanguage();
   const pathname = usePathname();
@@ -127,7 +153,7 @@ export default function AIAssistantWidget() {
     return () => window.removeEventListener('zahi:open-agent-chat', handleOpenEvent);
   }, []);
 
-  // Initial load + 4-second live sync polling with Telegram while chat drawer is open
+  // Initial load + 15-second idle sync polling with Telegram while chat drawer is open
   useEffect(() => {
     if (!isOpen || sessionStatus !== 'authenticated') return;
 
@@ -137,7 +163,7 @@ export default function AIAssistantWidget() {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
         void fetchConversationHistory(false);
       }
-    }, 4000);
+    }, 15000);
 
     return () => clearInterval(intervalId);
   }, [isOpen, sessionStatus, fetchConversationHistory]);
@@ -609,8 +635,8 @@ export default function AIAssistantWidget() {
                       </a>
                     ))}
 
-                  <div className="leading-relaxed whitespace-pre-wrap">
-                    {toEnglishDigits(msg.content)}
+                  <div dir="auto" className="leading-relaxed whitespace-pre-wrap break-words">
+                    {renderFormattedChatText(toEnglishDigits(msg.content))}
                   </div>
 
                   {/* Interactive Approval Buttons Inside Web Chat Bubble */}

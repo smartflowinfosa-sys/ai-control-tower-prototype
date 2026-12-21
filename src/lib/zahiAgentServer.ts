@@ -2176,9 +2176,12 @@ ${itemizedConsumptionMarkdown}
     : ''
 }
 القواعد الصارمة:
-1. استفسارات القراءة والتحديث (Read / Refresh):
+1. استفسارات القراءة والتحديث والتحليل (Read / Refresh / Analysis):
+   - أجب على السؤال المطلوب بدقة واختصار بلغة عربية طبيعية واضحة: لا تسرد كامل قائمة المخزون إذا سأل المستخدم عن أصناف محددة (مثل P1 أو P7 أو P8)، ولا تُسرّب أبداً نصوصاً برمجية أو تشخيصية خام مثل \`target_date = ...\` أو أسماء حقول JSON داخل الرد.
+   - عند الحديث عن أرصدة المخزون، فرّق بوضوح بين مستويي المخزون في زاهي: **المستودع الرئيسي** (\`main_stock\`)، و**مخزون الإنتاج** (\`production_stock\` — والذي قد يكون سالباً بشكل طبيعي عند خصم الاستهلاك اليومي قبل تنفيذ تحويل كراتين من المستودع الرئيسي)، و**الإجمالي الكلي** (\`current_stock\`).
+   - في الأسئلة التحليلية والمقارنات (مثل مقارنة الأصناف الناقصة وتحديد الأخطر والأولوية)، قدّم تحليلاً عملياً حقيقياً يوازن بين مقدار العجز مقارنة بحد إعادة الطلب، ومعدل الاستهلاك / أيام التغطية، والمخاطر التشغيلية على التغليف والتوصيل استناداً إلى البيانات الحية المتوفرة.
    - أجب فوراً بدقة من البيانات الحية + SOPs + ذاكرة التعلّم (مع احترام صلاحيات المستخدم). إذا سأل عن قسم ضمن restricted_sections اعتذر بوضوح بالعبارة: "⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام."
-   - إذا طلب المستخدم تحديث معلوماتك أو إعادة الفحص ("حدث معلوماتك"، "شيك مرة ثانية"، "تأكد من النظام"، "اعرض البيانات المحدثة")، اعتمد البيانات الحية المجلوبة تواً من Supabase في \`liveContext\` بتوقيت \`fresh_snapshot_timestamp_ksa\` ولخّص أحدث حالة بدون أخطاء وبدون إنشاء أي إجراء تغييري (\`"proposed_action": null\`).
+   - إذا طلب المستخدم تحديث معلوماتك أو إعادة الفحص ("حدث معلوماتك"، "شيك مرة ثانية"، "تأكد من النظام"، "اعرض البيانات المحدثة")، اعتمد البيانات الحية المجلوبة تواً من Supabase بتوقيت الرياض ولخّص أحدث حالة بدون أخطاء وبدون إنشاء أي إجراء تغييري (\`"proposed_action": null\`).
    - إذا كانت الرسالة غامضة أو غير مفهومة، لا تصمت أبداً؛ اطلب التوضيح بعبارة واضحة مثل: "❓ لم يتضح لي المطلوب بدقة؛ هل تقصد الاستعلام عن استهلاك تاريخ محدد أم تنفيذ إجراء في المخزون؟"
 2. بوابة الاعتماد الصارمة لأي تعديل (Write-Approval Gate):
    - يُمنع منعاً باتاً تعديل قاعدة البيانات أو تنفيذ أي إجراء تغييري مباشرة دون موافقة صريحة من المستخدم!
@@ -2241,9 +2244,19 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
       ? `اقرأ البيانات الموجودة في هذا المرفق (${normalizedAttachments[0]?.name || attachment?.name || 'صورة/مستند'}) بالتفصيل.`
       : '');
 
-  // Priority 1: Gemini Multimodal Vision & Text (2.5 Flash -> 2.0 Flash only on 429/503/timeout, 8000ms cap)
+  const sanitizeLlmError = (raw: unknown): string => {
+    const str = raw instanceof Error ? raw.message : String(raw || 'unknown error');
+    return str
+      .replace(/key=[^&\s]+/gi, 'key=***')
+      .replace(/Bearer\s+\S+/gi, 'Bearer ***')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 180);
+  };
+
+  // Priority 1: Gemini Multimodal Vision & Text (live verified models: gemini-3.5-flash -> gemini-flash-lite-latest, 8000ms cap)
   if (process.env.GEMINI_API_KEY) {
-    const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+    const geminiModels = ['gemini-3.5-flash', 'gemini-flash-lite-latest'];
     for (let i = 0; i < geminiModels.length; i += 1) {
       const geminiModel = geminiModels[i];
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -2288,21 +2301,47 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
           if (text) {
             const parsed = parseJsonResponseSafely(text);
             if (parsed) {
-              return finalizeResult(parsed, geminiModel);
+              return finalizeResult(parsed, `Gemini (${geminiModel})`);
             }
           }
-        } else if (res.status !== 429 && res.status !== 503) {
-          // Do not waste another 8s on Gemini fallback if non-transient error
-          break;
+          console.warn('[ZahiAgent LLM]', {
+            provider: 'Gemini',
+            model: geminiModel,
+            status: res.status,
+            error: 'Empty or unparseable response body',
+          });
+        } else {
+          const errBody = await res.text().catch(() => '');
+          let snippet = errBody;
+          try {
+            const parsedErr = JSON.parse(errBody);
+            snippet = parsedErr?.error?.message || errBody;
+          } catch {
+            // keep raw snippet
+          }
+          console.warn('[ZahiAgent LLM]', {
+            provider: 'Gemini',
+            model: geminiModel,
+            status: res.status,
+            error: sanitizeLlmError(snippet),
+          });
+          if (res.status === 401 || res.status === 403) {
+            break;
+          }
         }
       } catch (err) {
         if (timeout) clearTimeout(timeout);
-        console.warn(`[ZahiAgent] ${geminiModel} failed:`, err instanceof Error ? err.message : err);
+        console.warn('[ZahiAgent LLM]', {
+          provider: 'Gemini',
+          model: geminiModel,
+          status: 'ERR',
+          error: sanitizeLlmError(err),
+        });
       }
     }
   }
 
-  // Priority 2: OpenRouter fallback (maxRetries: 0, 8000ms cap, max 2 models)
+  // Priority 2: OpenRouter fallback (maxRetries: 0, 8000ms cap, verified live model)
   if (process.env.OPENROUTER_API_KEY) {
     try {
       const openrouter = new OpenAI({
@@ -2311,33 +2350,14 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
         timeout: 8000,
         maxRetries: 0,
       });
-      const candidateModels = [
-        'google/gemini-2.5-flash',
-        'meta-llama/llama-3.3-70b-instruct:free',
-      ];
+      const candidateModels = ['openrouter/free'];
       for (const model of candidateModels) {
         try {
-          const userContent:
-            | string
-            | Array<{ type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }> =
-            normalizedAttachments.some((a) => a.mimeType.startsWith('image/')) &&
-            model.includes('gemini')
-              ? [
-                  ...normalizedAttachments
-                    .filter((a) => a.mimeType.startsWith('image/'))
-                    .map((a) => ({
-                      type: 'image_url' as const,
-                      image_url: { url: `data:${a.mimeType};base64,${a.base64Data}` },
-                    })),
-                  { type: 'text' as const, text: effectivePrompt },
-                ]
-              : effectivePrompt;
-
           const completion = await openrouter.chat.completions.create({
             model,
             messages: [
               { role: 'system', content: systemPrompt },
-              { role: 'user', content: userContent as string },
+              { role: 'user', content: effectivePrompt },
             ],
             temperature: 0.2,
           });
@@ -2345,19 +2365,39 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
           if (text) {
             const parsed = parseJsonResponseSafely(text);
             if (parsed) {
-              return finalizeResult(parsed, model);
+              return finalizeResult(parsed, `OpenRouter (${model})`);
             }
           }
-        } catch {
-          // try next OpenRouter model
+          console.warn('[ZahiAgent LLM]', {
+            provider: 'OpenRouter',
+            model,
+            status: 200,
+            error: 'Empty or unparseable response body',
+          });
+        } catch (err: unknown) {
+          const status = (err as { status?: number })?.status ?? 'ERR';
+          console.warn('[ZahiAgent LLM]', {
+            provider: 'OpenRouter',
+            model,
+            status,
+            error: sanitizeLlmError(err),
+          });
+          if (status === 401 || status === 402) {
+            break;
+          }
         }
       }
-    } catch {
-      // fall through
+    } catch (err) {
+      console.warn('[ZahiAgent LLM]', {
+        provider: 'OpenRouter',
+        model: 'init',
+        status: 'ERR',
+        error: sanitizeLlmError(err),
+      });
     }
   }
 
-  // Priority 3: DeepSeek fallback (text only, maxRetries: 0, 8000ms cap)
+  // Priority 3: DeepSeek fallback (text only, maxRetries: 0, 8000ms cap, immediate bailout on 402)
   if (process.env.DEEPSEEK_API_KEY && normalizedAttachments.length === 0) {
     try {
       const deepseek = new OpenAI({
@@ -2378,11 +2418,23 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
       if (text) {
         const parsed = parseJsonResponseSafely(text);
         if (parsed) {
-          return finalizeResult(parsed, 'deepseek-chat');
+          return finalizeResult(parsed, 'DeepSeek (deepseek-chat)');
         }
       }
-    } catch {
-      // fall through
+      console.warn('[ZahiAgent LLM]', {
+        provider: 'DeepSeek',
+        model: 'deepseek-chat',
+        status: 200,
+        error: 'Empty or unparseable response body',
+      });
+    } catch (err: unknown) {
+      const status = (err as { status?: number })?.status ?? 'ERR';
+      console.warn('[ZahiAgent LLM]', {
+        provider: 'DeepSeek',
+        model: 'deepseek-chat',
+        status,
+        error: sanitizeLlmError(err),
+      });
     }
   }
 

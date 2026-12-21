@@ -5,7 +5,7 @@ import { authOptions } from '@/lib/auth';
 import { isAdminRole, normalizePermissions } from '@/lib/permissions';
 import { validateUploadedFileBuffer } from '@/lib/fileUploadValidation';
 
-const VISION_MODELS = ['gemini-2.5-flash', 'gemini-2.0-flash'] as const;
+const VISION_MODELS = ['gemini-3.5-flash', 'gemini-flash-lite-latest'] as const;
 const VISION_TIMEOUT_MS = 12000;
 
 export async function POST(req: NextRequest) {

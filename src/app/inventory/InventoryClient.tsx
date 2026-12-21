@@ -1959,9 +1959,9 @@ export default function InventoryClient({
       <tr>
         <th>الرمز</th>
         <th>اسم الصنف</th>
-        <th>الرصيد الافتتاحي</th>
+        <th>رصيد الإنتاج (قبل الخصم)</th>
         <th>الكمية المستهلكة</th>
-        <th>الرصيد الحالي</th>
+        <th>رصيد الإنتاج (بعد الخصم)</th>
       </tr>
     </thead>
     <tbody>

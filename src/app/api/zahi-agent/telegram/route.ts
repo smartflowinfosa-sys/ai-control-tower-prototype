@@ -317,8 +317,8 @@ async function transcribeTelegramAudio(params: {
   const audioMime = normalizeAudioMimeType(params.media.mime_type, dl.filePath);
   const base64Audio = dl.buffer.toString('base64');
   const geminiModels: Array<{ model: string; timeoutMs: number }> = [
-    { model: 'gemini-2.5-flash', timeoutMs: 10000 },
-    { model: 'gemini-2.0-flash', timeoutMs: 8000 },
+    { model: 'gemini-3.5-flash', timeoutMs: 10000 },
+    { model: 'gemini-flash-lite-latest', timeoutMs: 8000 },
   ];
 
   for (const { model, timeoutMs } of geminiModels) {

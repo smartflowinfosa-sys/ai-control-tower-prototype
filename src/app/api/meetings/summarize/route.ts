@@ -105,7 +105,7 @@ async function callOpenAICompatible(
 
 async function callGeminiDirect(apiKey: string, userMessage: string): Promise<ProviderResult> {
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${encodeURIComponent(
       apiKey
     )}`;
     const res = await fetch(endpoint, {
@@ -225,14 +225,13 @@ export async function POST(req: Request) {
     const deepseekKey = (process.env.DEEPSEEK_API_KEY || '').trim();
 
     let generatedMinutes = '';
-    let engineUsed: 'openrouter' | 'gemini-2.5-flash' | 'deepseek-chat' | null = null;
+    let engineUsed: 'openrouter' | 'gemini-3.5-flash' | 'deepseek-chat' | null = null;
     const errorReasons: string[] = [];
 
     // 1) First try OPENROUTER_API_KEY with max_tokens: 1500 and automatic model fallback
     if (openrouterKey) {
       const openrouterModels = [
-        'google/gemini-2.5-flash',
-        'deepseek/deepseek-chat',
+        'openrouter/free',
         'openrouter/auto',
       ];
       for (const model of openrouterModels) {
@@ -257,12 +256,12 @@ export async function POST(req: Request) {
       }
     }
 
-    // 2) Next try GEMINI_API_KEY strictly if it starts with AIza
-    if (!generatedMinutes && geminiKey && geminiKey.startsWith('AIza')) {
+    // 2) Next try GEMINI_API_KEY directly (supports AIza... and AQ.... keys)
+    if (!generatedMinutes && geminiKey) {
       const res = await callGeminiDirect(geminiKey, userPrompt);
       if (res.text) {
         generatedMinutes = cleanPlainTextMinutes(res.text);
-        engineUsed = 'gemini-2.5-flash';
+        engineUsed = 'gemini-3.5-flash';
       } else if (res.errorDetails) {
         errorReasons.push(res.errorDetails);
       }
