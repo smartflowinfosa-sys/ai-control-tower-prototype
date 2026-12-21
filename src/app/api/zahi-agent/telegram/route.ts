@@ -178,18 +178,36 @@ async function callTelegramApi(
   botToken: string,
   method: string,
   payload: Record<string, unknown>
-): Promise<{ ok: boolean; result?: unknown; description?: string }> {
+): Promise<{ ok: boolean; result?: unknown; description?: string; error_code?: number }> {
   try {
     const res = await fetch(`https://api.telegram.org/bot${botToken}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const data = await res.json().catch(() => ({ ok: false }));
-    return data as { ok: boolean; result?: unknown; description?: string };
+    const data = (await res.json().catch(() => ({ ok: false }))) as {
+      ok: boolean;
+      result?: unknown;
+      description?: string;
+      error_code?: number;
+    };
+    if (!res.ok || !data?.ok) {
+      console.warn('[ZahiAgent Telegram]', {
+        method,
+        status: res.status,
+        error_code: data?.error_code ?? null,
+        description: String(data?.description || res.statusText || 'Telegram API error').slice(0, 180),
+      });
+    }
+    return data;
   } catch (err) {
-    console.error(`[telegram/${method}] request error:`, err);
-    return { ok: false };
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('[ZahiAgent Telegram]', {
+      method,
+      status: 'ERR',
+      error: msg.replace(/bot[^/\s]+/gi, 'bot***').slice(0, 180),
+    });
+    return { ok: false, description: msg };
   }
 }
 
@@ -271,6 +289,11 @@ async function downloadTelegramFileById(params: {
 
   const fileRes = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
   if (!fileRes.ok) {
+    console.warn('[ZahiAgent Telegram]', {
+      method: 'downloadFile',
+      status: fileRes.status,
+      description: String(fileRes.statusText || 'File download failed').slice(0, 140),
+    });
     return { error: 'DOWNLOAD_FAILED' };
   }
 
@@ -367,8 +390,8 @@ async function transcribeTelegramAudio(params: {
   const audioMime = normalizeAudioMimeType(params.media.mime_type, dl.filePath);
   const base64Audio = dl.buffer.toString('base64');
   const geminiModels: Array<{ model: string; timeoutMs: number }> = [
-    { model: 'gemini-3.5-flash', timeoutMs: 10000 },
-    { model: 'gemini-flash-lite-latest', timeoutMs: 8000 },
+    { model: 'gemini-flash-lite-latest', timeoutMs: 12000 },
+    { model: 'gemini-3.5-flash', timeoutMs: 12000 },
   ];
 
   for (const { model, timeoutMs } of geminiModels) {
@@ -475,21 +498,15 @@ async function uploadTelegramImageBestEffort(
 
 async function handleLinkCommand(params: {
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
-  botToken: string;
   chatId: number;
   telegramUsername?: string;
   code: string;
-}) {
-  const { supabaseAdmin, botToken, chatId, telegramUsername, code } = params;
+}): Promise<string> {
+  const { supabaseAdmin, chatId, telegramUsername, code } = params;
   const cleanCode = toEnglishDigits(code).trim();
 
   if (!/^\d{6}$/.test(cleanCode)) {
-    await sendTelegramMessage(
-      botToken,
-      chatId,
-      'صيغة كود الربط غير صحيحة. أرسل الأمر بهذا الشكل: /link 123456'
-    );
-    return;
+    return 'صيغة كود الربط غير صحيحة. أرسل الأمر بهذا الشكل: /link 123456';
   }
 
   const { data: users, error } = await supabaseAdmin
@@ -499,12 +516,7 @@ async function handleLinkCommand(params: {
     .limit(2);
 
   if (error || !users || users.length === 0) {
-    await sendTelegramMessage(
-      botToken,
-      chatId,
-      'كود الربط غير صحيح أو منتهي الصلاحية. يرجى توليد كود جديد من لوحة تحكم زاهي (الملف الشخصي -> ربط Zahi agent).'
-    );
-    return;
+    return 'كود الربط غير صحيح أو منتهي الصلاحية. يرجى توليد كود جديد من لوحة تحكم زاهي (الملف الشخصي -> ربط Zahi agent).';
   }
 
   const matchedUser = users[0] as {
@@ -518,12 +530,7 @@ async function handleLinkCommand(params: {
   };
 
   if (!isTelegramCodeActive(matchedUser.telegram_link_code, matchedUser.telegram_link_expires_at)) {
-    await sendTelegramMessage(
-      botToken,
-      chatId,
-      'انتهت صلاحية كود الربط (مدته 15 دقيقة). يرجى توليد كود جديد من لوحة تحكم زاهي.'
-    );
-    return;
+    return 'انتهت صلاحية كود الربط (مدته 15 دقيقة). يرجى توليد كود جديد من لوحة تحكم زاهي.';
   }
 
   const roleUpper = String(matchedUser.role || '').trim().toUpperCase();
@@ -532,8 +539,7 @@ async function handleLinkCommand(params: {
     roleUpper === 'ADMIN' || roleUpper === 'SUPERADMIN' || perms.includes('telegram_bot');
 
   if (!hasBotAccess) {
-    await sendTelegramMessage(botToken, chatId, MSG_PERMISSION_DENIED);
-    return;
+    return MSG_PERMISSION_DENIED;
   }
 
   // Detach any other account currently pointing to this chat_id so 1 chat = 1 employee
@@ -557,55 +563,48 @@ async function handleLinkCommand(params: {
     .eq('id', matchedUser.id);
 
   if (updateErr) {
-    await sendTelegramMessage(
-      botToken,
-      chatId,
-      '⚠️ تعذر حفظ الربط في النظام حالياً. يرجى المحاولة مرة أخرى بعد قليل.'
-    );
-    return;
+    return '⚠️ تعذر حفظ الربط في النظام حالياً. يرجى المحاولة مرة أخرى بعد قليل.';
   }
 
   const displayName = String(matchedUser.name_ar || matchedUser.username).trim();
-  await sendTelegramMessage(
-    botToken,
-    chatId,
-    `حياك الله يا ${displayName} 👋\nتم ربط حسابك في تيليجرام بنجاح مع Zahi agent، ومحادثاتك هنا متزامنة مباشرة مع الشات داخل لوحة التحكم.\nتقدر الآن تسأل عن المخزون والموردين والاستهلاك أو ترفع صور الفواتير وإيصالات التحويل أو ترسل رسالة صوتية مباشرة.`
-  );
+  return `حياك الله يا ${displayName} 👋\nتم ربط حسابك في تيليجرام بنجاح مع Zahi agent، ومحادثاتك هنا متزامنة مباشرة مع الشات داخل لوحة التحكم.\nتقدر الآن تسأل عن المخزون والموردين والاستهلاك أو ترفع صور الفواتير وإيصالات التحويل أو ترسل رسالة صوتية مباشرة.`;
 }
 
 async function handleCallbackQuery(params: {
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>;
   botToken: string;
   callbackQuery: TelegramCallbackQuery;
-}) {
-  const { supabaseAdmin, botToken, callbackQuery } = params;
-  const chatId = callbackQuery.message?.chat?.id ?? callbackQuery.from?.id;
+  isN8nDelivery: boolean;
+}): Promise<{ chatId: number | null; reply: string | null }> {
+  const { supabaseAdmin, botToken, callbackQuery, isN8nDelivery } = params;
+  const chatId = callbackQuery.message?.chat?.id ?? callbackQuery.from?.id ?? null;
 
   if (isZahiAgentReadOnly()) {
-    await callTelegramApi(botToken, 'answerCallbackQuery', {
-      callback_query_id: callbackQuery.id,
-      text: 'وضع القراءة والتحليل فقط (Read-Only) مفعّل حالياً.',
-      show_alert: true,
-    });
-    if (chatId && callbackQuery.message?.message_id) {
-      await callTelegramApi(botToken, 'editMessageReplyMarkup', {
-        chat_id: chatId,
-        message_id: callbackQuery.message.message_id,
-        reply_markup: { inline_keyboard: [] },
+    if (!isN8nDelivery && botToken) {
+      await callTelegramApi(botToken, 'answerCallbackQuery', {
+        callback_query_id: callbackQuery.id,
+        text: 'وضع القراءة والتحليل فقط (Read-Only) مفعّل حالياً.',
+        show_alert: true,
       });
+      if (chatId && callbackQuery.message?.message_id) {
+        await callTelegramApi(botToken, 'editMessageReplyMarkup', {
+          chat_id: chatId,
+          message_id: callbackQuery.message.message_id,
+          reply_markup: { inline_keyboard: [] },
+        });
+      }
     }
-    if (chatId) {
-      await sendTelegramMessage(botToken, chatId, ZAHI_AGENT_READ_ONLY_MESSAGE);
-    }
-    return;
+    return { chatId, reply: chatId ? ZAHI_AGENT_READ_ONLY_MESSAGE : null };
   }
 
-  await callTelegramApi(botToken, 'answerCallbackQuery', {
-    callback_query_id: callbackQuery.id,
-    text: 'جاري المعالجة...',
-  });
+  if (!isN8nDelivery && botToken) {
+    await callTelegramApi(botToken, 'answerCallbackQuery', {
+      callback_query_id: callbackQuery.id,
+      text: 'جاري المعالجة...',
+    });
+  }
 
-  if (!chatId) return;
+  if (!chatId) return { chatId: null, reply: null };
 
   const user = await getAgentUserByTelegramChatId(
     supabaseAdmin,
@@ -613,22 +612,19 @@ async function handleCallbackQuery(params: {
     callbackQuery.from?.username
   );
   if (!user || (!user.isAdmin && !user.permissions.includes('telegram_bot'))) {
-    await sendTelegramMessage(botToken, chatId, MSG_PERMISSION_DENIED);
-    return;
+    return { chatId, reply: MSG_PERMISSION_DENIED };
   }
 
   const rawData = String(callbackQuery.data || '').trim();
   const sepIdx = rawData.indexOf(':');
   if (sepIdx <= 0) {
-    await sendTelegramMessage(botToken, chatId, MSG_AMBIGUOUS);
-    return;
+    return { chatId, reply: MSG_AMBIGUOUS };
   }
 
   const decisionRaw = rawData.slice(0, sepIdx).trim().toLowerCase();
   const actionId = rawData.slice(sepIdx + 1).trim();
   if ((decisionRaw !== 'approve' && decisionRaw !== 'cancel') || !actionId) {
-    await sendTelegramMessage(botToken, chatId, MSG_AMBIGUOUS);
-    return;
+    return { chatId, reply: MSG_AMBIGUOUS };
   }
 
   const outcome = await handlePendingActionDecision({
@@ -639,7 +635,7 @@ async function handleCallbackQuery(params: {
     channel: 'telegram',
   });
 
-  if (callbackQuery.message?.message_id) {
+  if (!isN8nDelivery && botToken && callbackQuery.message?.message_id) {
     await callTelegramApi(botToken, 'editMessageReplyMarkup', {
       chat_id: chatId,
       message_id: callbackQuery.message.message_id,
@@ -647,7 +643,7 @@ async function handleCallbackQuery(params: {
     });
   }
 
-  await sendTelegramMessage(botToken, chatId, outcome.message || MSG_SERVER_ERROR);
+  return { chatId, reply: outcome.message || MSG_SERVER_ERROR };
 }
 
 export async function GET() {
@@ -663,20 +659,51 @@ export async function POST(req: Request) {
     return NextResponse.json({ ok: false, error: 'Unauthorized webhook secret' }, { status: 401 });
   }
 
+  const isN8nDelivery =
+    String(req.headers.get('x-zahi-delivery') || '').trim().toLowerCase() === 'n8n';
   const botToken = getTelegramBotToken();
-  if (!botToken) {
+
+  if (!botToken && !isN8nDelivery) {
     return NextResponse.json(
       { ok: false, error: 'TELEGRAM_BOT_TOKEN is not configured' },
       { status: 503 }
     );
   }
 
+  const deliverReply = async (
+    chatId: number,
+    rawText: string,
+    options?: {
+      inlineKeyboard?: TelegramInlineKeyboardButton[][];
+      provider?: string;
+    }
+  ) => {
+    const normalizedText = toEnglishDigits(String(rawText || '').trim()) || MSG_AMBIGUOUS;
+    if (isN8nDelivery) {
+      return NextResponse.json({
+        ok: true,
+        shouldReply: true,
+        chatId: String(chatId),
+        reply: stripRawMarkdownForPlainText(normalizedText),
+        replyHtml: formatTelegramHtml(normalizedText),
+        ...(options?.provider ? { provider: options.provider } : {}),
+      });
+    }
+    await sendTelegramMessage(botToken, chatId, normalizedText, options?.inlineKeyboard);
+    return NextResponse.json({ ok: true });
+  };
+
+  const ignoredResponse = () =>
+    isN8nDelivery
+      ? NextResponse.json({ ok: true, shouldReply: false, chatId: null, reply: '' })
+      : NextResponse.json({ ok: true, ignored: true });
+
   let resolvedChatId: number | null = null;
 
   try {
     const update = (await req.json().catch(() => null)) as TelegramUpdate | null;
     if (!update || typeof update !== 'object') {
-      return NextResponse.json({ ok: true, ignored: true });
+      return ignoredResponse();
     }
 
     resolvedChatId =
@@ -689,23 +716,29 @@ export async function POST(req: Request) {
     const supabaseAdmin = getSupabaseAdmin();
 
     if (update.callback_query) {
-      await handleCallbackQuery({
+      const cbRes = await handleCallbackQuery({
         supabaseAdmin,
         botToken,
         callbackQuery: update.callback_query,
+        isN8nDelivery,
       });
-      return NextResponse.json({ ok: true });
+      if (cbRes.chatId !== null && cbRes.reply) {
+        return await deliverReply(cbRes.chatId, cbRes.reply);
+      }
+      return ignoredResponse();
     }
 
     const message = update.message || update.edited_message;
     if (!message || !message.chat?.id) {
-      return NextResponse.json({ ok: true, ignored: true });
+      return ignoredResponse();
     }
 
     const chatId = message.chat.id;
     resolvedChatId = chatId;
-    // Immediately show "typing..." indicator so the user gets instant feedback
-    void sendTelegramChatAction(botToken, chatId, 'typing');
+    // Immediately show "typing..." indicator in direct Telegram mode (skipped in n8n delivery mode)
+    if (!isN8nDelivery && botToken) {
+      void sendTelegramChatAction(botToken, chatId, 'typing');
+    }
     const rawText = String(message.text || '').trim();
     const rawCaption = String(message.caption || '').trim();
     const normalizedCommandText = toEnglishDigits(rawText).trim();
@@ -713,45 +746,39 @@ export async function POST(req: Request) {
     // Handle /link <6-digit-code> or /start <6-digit-code>
     const linkMatch = normalizedCommandText.match(/^\/(?:link|start)\s+(\d{6})$/i);
     if (linkMatch) {
-      await handleLinkCommand({
+      const linkReply = await handleLinkCommand({
         supabaseAdmin,
-        botToken,
         chatId,
         telegramUsername: message.from?.username,
         code: linkMatch[1],
       });
-      return NextResponse.json({ ok: true });
+      return await deliverReply(chatId, linkReply);
     }
 
     // Handle bare /start or /link help
     if (/^\/start$/i.test(normalizedCommandText)) {
-      const existingUser = await getAgentUserByTelegramChatId(supabaseAdmin, chatId);
+      const existingUser = await getAgentUserByTelegramChatId(
+        supabaseAdmin,
+        chatId,
+        message.from?.username
+      );
       if (
         existingUser &&
         (existingUser.isAdmin || existingUser.permissions.includes('telegram_bot'))
       ) {
-        await sendTelegramMessage(
-          botToken,
+        return await deliverReply(
           chatId,
           `أهلاً بك يا ${existingUser.displayName} 👋\nحسابك مربوط حالياً بـ Zahi agent.\nتفضل بسؤالك نصياً أو صوتياً أو ارفع صورة فاتورة أو إيصال تحويل مباشرة.`
         );
-      } else {
-        await sendTelegramMessage(
-          botToken,
-          chatId,
-          'مرحباً بك في Zahi agent 👋\nلربط حسابك بالنظام:\n1. افتح لوحة تحكم زاهي -> الملف الشخصي -> ربط Zahi agent (تيليجرام).\n2. اضغط "توليد كود ربط سريع".\n3. أرسل هنا الأمر: /link متبوعاً بالكود المكون من 6 أرقام.'
-        );
       }
-      return NextResponse.json({ ok: true });
+      return await deliverReply(
+        chatId,
+        'مرحباً بك في Zahi agent 👋\nلربط حسابك بالنظام:\n1. افتح لوحة تحكم زاهي -> الملف الشخصي -> ربط Zahi agent (تيليجرام).\n2. اضغط "توليد كود ربط سريع".\n3. أرسل هنا الأمر: /link متبوعاً بالكود المكون من 6 أرقام.'
+      );
     }
 
     if (/^\/link$/i.test(normalizedCommandText)) {
-      await sendTelegramMessage(
-        botToken,
-        chatId,
-        'يرجى كتابة الكود بعد الأمر بهذا الشكل:\n/link 123456'
-      );
-      return NextResponse.json({ ok: true });
+      return await deliverReply(chatId, 'يرجى كتابة الكود بعد الأمر بهذا الشكل:\n/link 123456');
     }
 
     const user = await getAgentUserByTelegramChatId(
@@ -760,31 +787,32 @@ export async function POST(req: Request) {
       message.from?.username
     );
     if (!user) {
-      await sendTelegramMessage(
-        botToken,
+      return await deliverReply(
         chatId,
         'حساب تيليجرام هذا غير مربوط بأي موظف في زاهي.\nافتح ملفك الشخصي في لوحة تحكم زاهي، ولّد كود ربط سريع من قسم "ربط Zahi agent (تيليجرام)"، ثم أرسل هنا:\n/link الكود'
       );
-      return NextResponse.json({ ok: true });
     }
 
     if (!user.isAdmin && !user.permissions.includes('telegram_bot')) {
-      await sendTelegramMessage(botToken, chatId, MSG_PERMISSION_DENIED);
-      return NextResponse.json({ ok: true });
+      return await deliverReply(chatId, MSG_PERMISSION_DENIED);
     }
 
     // Handle Telegram Voice / Audio messages via Gemini Speech Transcription
     let voiceTranscript = '';
     const audioMedia = message.voice || message.audio;
     if (audioMedia) {
-      await sendTelegramChatAction(botToken, chatId, 'typing');
+      if (!botToken) {
+        return await deliverReply(chatId, MSG_VOICE_FAILED);
+      }
+      if (!isN8nDelivery) {
+        await sendTelegramChatAction(botToken, chatId, 'typing');
+      }
       const transcribed = await transcribeTelegramAudio({
         botToken,
         media: audioMedia,
       });
       if (!transcribed) {
-        await sendTelegramMessage(botToken, chatId, MSG_VOICE_FAILED);
-        return NextResponse.json({ ok: true });
+        return await deliverReply(chatId, MSG_VOICE_FAILED);
       }
       voiceTranscript = transcribed;
     }
@@ -793,6 +821,9 @@ export async function POST(req: Request) {
     let attachmentUrl: string | null = null;
 
     if (Array.isArray(message.photo) && message.photo.length > 0) {
+      if (!botToken) {
+        return await deliverReply(chatId, 'تعذر تحميل الصورة لأن TELEGRAM_BOT_TOKEN غير مضبوط.');
+      }
       const bestPhoto = message.photo[message.photo.length - 1];
       const downloaded = await downloadTelegramMediaAttachment({
         botToken,
@@ -800,12 +831,10 @@ export async function POST(req: Request) {
         declaredFileSize: bestPhoto.file_size,
       });
       if (downloaded.error || !downloaded.attachment || !downloaded.buffer) {
-        await sendTelegramMessage(
-          botToken,
+        return await deliverReply(
           chatId,
           downloaded.error || 'تعذر قراءة الصورة المرفقة. يرجى إعادة إرسالها.'
         );
-        return NextResponse.json({ ok: true });
       }
       attachmentUrl = await uploadTelegramImageBestEffort(
         supabaseAdmin,
@@ -822,24 +851,29 @@ export async function POST(req: Request) {
       const isDocPdf = docMime === 'application/pdf' || docNameLower.endsWith('.pdf');
       const isDocImage = docMime.startsWith('image/');
       if (docMime.startsWith('audio/')) {
-        await sendTelegramChatAction(botToken, chatId, 'typing');
+        if (!botToken) {
+          return await deliverReply(chatId, MSG_VOICE_FAILED);
+        }
+        if (!isN8nDelivery) {
+          await sendTelegramChatAction(botToken, chatId, 'typing');
+        }
         const transcribed = await transcribeTelegramAudio({
           botToken,
           media: message.document,
         });
         if (!transcribed) {
-          await sendTelegramMessage(botToken, chatId, MSG_VOICE_FAILED);
-          return NextResponse.json({ ok: true });
+          return await deliverReply(chatId, MSG_VOICE_FAILED);
         }
         voiceTranscript = transcribed;
       } else if (!isDocImage && !isDocPdf) {
-        await sendTelegramMessage(
-          botToken,
+        return await deliverReply(
           chatId,
           'يدعم البوت حالياً الرسائل النصية والصوتية والصور (JPG / PNG / WEBP بحد أقصى 5MB) وملفات PDF (بحد أقصى 10MB).'
         );
-        return NextResponse.json({ ok: true });
       } else {
+        if (!botToken) {
+          return await deliverReply(chatId, 'تعذر تحميل الملف لأن TELEGRAM_BOT_TOKEN غير مضبوط.');
+        }
         const downloaded = await downloadTelegramMediaAttachment({
           botToken,
           fileId: message.document.file_id,
@@ -848,12 +882,7 @@ export async function POST(req: Request) {
           fallbackFileName: message.document.file_name,
         });
         if (downloaded.error || !downloaded.attachment || !downloaded.buffer) {
-          await sendTelegramMessage(
-            botToken,
-            chatId,
-            downloaded.error || 'تعذر قراءة الملف المرفق.'
-          );
-          return NextResponse.json({ ok: true });
+          return await deliverReply(chatId, downloaded.error || 'تعذر قراءة الملف المرفق.');
         }
         attachmentUrl = await uploadTelegramImageBestEffort(
           supabaseAdmin,
@@ -872,11 +901,12 @@ export async function POST(req: Request) {
       (images.length > 0 ? 'اقرأ البيانات الموجودة في هذه الصورة بالتفصيل' : '');
 
     if (!effectivePrompt && images.length === 0) {
-      await sendTelegramMessage(botToken, chatId, MSG_AMBIGUOUS);
-      return NextResponse.json({ ok: true });
+      return await deliverReply(chatId, MSG_AMBIGUOUS);
     }
 
-    await sendTelegramChatAction(botToken, chatId, 'typing');
+    if (!isN8nDelivery && botToken) {
+      await sendTelegramChatAction(botToken, chatId, 'typing');
+    }
 
     const turnResult = await runZahiAgentTurn({
       supabaseAdmin,
@@ -913,17 +943,19 @@ export async function POST(req: Request) {
         : undefined;
 
     const finalTelegramReply = String(turnResult.reply || '').trim() || MSG_AMBIGUOUS;
-    await sendTelegramMessage(botToken, chatId, finalTelegramReply, inlineKeyboard);
-    return NextResponse.json({ ok: true });
+    return await deliverReply(chatId, finalTelegramReply, {
+      inlineKeyboard,
+      provider: turnResult.provider,
+    });
   } catch (err) {
     console.error('[api/zahi-agent/telegram] webhook error:', err);
     if (resolvedChatId !== null) {
       try {
-        await sendTelegramMessage(botToken, resolvedChatId, MSG_SERVER_ERROR);
+        return await deliverReply(resolvedChatId, MSG_SERVER_ERROR);
       } catch (notifyErr) {
         console.error('[api/zahi-agent/telegram] fallback sendMessage failed:', notifyErr);
       }
     }
-    return NextResponse.json({ ok: true });
+    return ignoredResponse();
   }
 }

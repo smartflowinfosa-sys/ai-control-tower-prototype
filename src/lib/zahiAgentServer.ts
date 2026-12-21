@@ -2292,9 +2292,9 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
       .slice(0, 180);
   };
 
-  // Priority 1: Gemini Multimodal Vision & Text (live verified models: gemini-3.5-flash -> gemini-flash-lite-latest, 8000ms cap)
+  // Priority 1: Gemini Multimodal Vision & Text (fastest verified primary: gemini-flash-lite-latest -> gemini-3.5-flash, 15000ms cap)
   if (process.env.GEMINI_API_KEY) {
-    const geminiModels = ['gemini-3.5-flash', 'gemini-flash-lite-latest'];
+    const geminiModels = ['gemini-flash-lite-latest', 'gemini-3.5-flash'];
     for (let i = 0; i < geminiModels.length; i += 1) {
       const geminiModel = geminiModels[i];
       let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -2314,7 +2314,7 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
         parts.push({ text: effectivePrompt });
 
         const controller = new AbortController();
-        timeout = setTimeout(() => controller.abort(), 8000);
+        timeout = setTimeout(() => controller.abort(), 15000);
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
