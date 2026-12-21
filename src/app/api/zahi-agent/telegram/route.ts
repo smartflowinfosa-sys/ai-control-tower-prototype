@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import type { AgentImageAttachment } from '@/lib/zahiAgentTypes';
@@ -97,9 +98,20 @@ function getTelegramBotToken(): string {
 
 function isWebhookAuthorized(req: Request): boolean {
   const secret = String(process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
-  if (!secret) return true;
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!secret) {
+    if (isProd) {
+      console.error('[telegram] TELEGRAM_WEBHOOK_SECRET is missing in production — rejecting request (fail-closed)');
+      return false;
+    }
+    return true;
+  }
   const headerToken = req.headers.get('x-telegram-bot-api-secret-token')?.trim() || '';
-  return headerToken === secret;
+  if (!headerToken) return false;
+  const expectedBuf = Buffer.from(secret, 'utf8');
+  const providedBuf = Buffer.from(headerToken, 'utf8');
+  if (expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 function normalizeImageMimeType(rawMime?: string | null, filePath?: string | null): string | null {
@@ -304,15 +316,19 @@ async function transcribeTelegramAudio(params: {
 
   const audioMime = normalizeAudioMimeType(params.media.mime_type, dl.filePath);
   const base64Audio = dl.buffer.toString('base64');
-  const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
+  const geminiModels: Array<{ model: string; timeoutMs: number }> = [
+    { model: 'gemini-2.5-flash', timeoutMs: 10000 },
+    { model: 'gemini-2.0-flash', timeoutMs: 8000 },
+  ];
 
-  for (const model of geminiModels) {
+  for (const { model, timeoutMs } of geminiModels) {
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
         apiKey
       )}`;
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 18000);
+      timeout = setTimeout(() => controller.abort(), timeoutMs);
       const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -357,6 +373,7 @@ async function transcribeTelegramAudio(params: {
         return toEnglishDigits(rawText);
       }
     } catch (err) {
+      if (timeout) clearTimeout(timeout);
       console.warn(`[telegram/voice] ${model} failed:`, err instanceof Error ? err.message : err);
     }
   }
@@ -612,6 +629,8 @@ export async function POST(req: Request) {
 
     const chatId = message.chat.id;
     resolvedChatId = chatId;
+    // Immediately show "typing..." indicator so the user gets instant feedback
+    void sendTelegramChatAction(botToken, chatId, 'typing');
     const rawText = String(message.text || '').trim();
     const rawCaption = String(message.caption || '').trim();
     const normalizedCommandText = toEnglishDigits(rawText).trim();

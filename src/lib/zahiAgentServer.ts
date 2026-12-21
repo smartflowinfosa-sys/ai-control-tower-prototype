@@ -405,6 +405,61 @@ export async function loadZahiAgentSettings(
   };
 }
 
+function isSmallTalkGreeting(prompt: string): boolean {
+  const clean = toEnglishDigits(String(prompt || '')).trim();
+  if (!clean || clean.length > 60) return false;
+  // Never treat as small talk if it contains operational/domain keywords or dates
+  if (
+    /\d{4}-\d{2}-\d{2}|\d{1,2}\/\d{1,2}|\bp\d{1,2}\b|مخزون|نواقص|استهلاك|خصم|مورد|دفع|سداد|أمر|امر|شراء|فاتورة|إيصال|ايصال|مستخدم|موظف|مهمة|تحديث|شيك|فحص|تقرير|مطبخ|تكرار|كرتون|حبة|رصيد|stock|inventory|supplier|payment|po\b/i.test(
+      clean
+    )
+  ) {
+    return false;
+  }
+  return /^(?:السلام\s+عليكم(?:\s+ورحمة\s+الله(?:\s+وبركاته)?)?|سلام(?:\s+عليكم)?|مرحبا+|مرحباً|اهلا+|أهلا+|أهلاً|هلا(?:\s+والله)?|يا\s*هلا|حياك(?:\s+الله)?|صباح\s+الخير|مساء\s+الخير|كيفك|كيف\s+الحال|شلونك|أخبارك|اخبارك|وش\s+الأخبار|شكرا+|شكراً|مشكور|يعطيك\s+العافية|الله\s+يعطيك\s+العافية|تمام|طيب|اوكي|أوكي|أبشر|ابشر|يسلمو|تسلم|hi|hello|hey|thanks|thank\s+you|ok|okay|test)[\s!?.،؟👋🙏]*$/i.test(
+    clean
+  );
+}
+
+function classifyPromptDataIntents(prompt: string, hasExplicitDates: boolean) {
+  const clean = toEnglishDigits(String(prompt || '')).trim();
+  const needsRefresh = isRefreshOrRequeryPrompt(clean);
+  const needsStaff =
+    needsRefresh ||
+    /موظف|فريق|مستخدم|صلاحي|أدمن|ادمن|مدير|مهمة|مهام|تواصل|تعيين|user|staff|admin|role|task/i.test(
+      clean
+    );
+  const needsConsumption =
+    hasExplicitDates ||
+    needsRefresh ||
+    /استهلاك|خصم|تغليف|تكرار|boq|packaging|وجب|طلب|اليوم|أمس|امس|غدا|غداً|بكرة|بكره|ديسمبر|نوفمبر|يناير|فبراير|مارس|تقرير|تشغيل|مطبخ/i.test(
+      clean
+    );
+  const needsInventory =
+    needsConsumption ||
+    needsRefresh ||
+    /مخزون|مخزن|مستودع|نواقص|نقص|صنف|أصناف|اصناف|كرتون|حبة|حبات|كمية|رصيد|تحويل|نقل|جرد|تعديل|\bp\d{1,2}\b|stock|inventory|reorder/i.test(
+      clean
+    );
+  const needsSuppliers =
+    needsRefresh ||
+    /مورد|موردين|مشتريات|أمر\s*شراء|امر\s*شراء|أوامر|اوامر|دفع|دفعة|دفعات|سداد|مستحق|مستحقات|مالي|مالية|فاتورة|فواتير|إيصال|ايصال|عربون|آجل|اجل|حوالة|تحويل\s*بنكي|supplier|\bpo\b|payment|invoice/i.test(
+      clean
+    );
+
+  // If prompt is empty (e.g. image only) or general non-greeting question, load lightweight summaries without heavy Techrar scans
+  const isGeneralQuery = !needsInventory && !needsSuppliers && !needsStaff;
+
+  return {
+    needsRefresh,
+    needsStaff,
+    needsConsumption,
+    needsInventory: needsInventory || isGeneralQuery,
+    needsSuppliers: needsSuppliers || isGeneralQuery,
+    isGeneralQuery,
+  };
+}
+
 export async function buildRbacLiveContext(
   supabaseAdmin: ReturnType<typeof getSupabaseAdmin>,
   user: AuthenticatedAgentUser,
@@ -418,7 +473,6 @@ export async function buildRbacLiveContext(
   if (!canSuppliers) restrictedSections.push('suppliers');
 
   const riyadhCtx = getRiyadhDateContext();
-  const staffDirectory = await loadStaffDirectoryContext(supabaseAdmin);
 
   const context: Record<string, unknown> = {
     time_and_schedule: {
@@ -445,64 +499,31 @@ export async function buildRbacLiveContext(
       allowed_sections: user.isAdmin ? ['all'] : user.permissions,
       restricted_sections: restrictedSections,
     },
-    staff_directory: staffDirectory,
   };
 
-  if (canInventory) {
-    const directDateMeta = extractRequestedConsumptionDatesWithMeta(userPrompt, riyadhCtx);
-    const combinedDatePrompt =
-      directDateMeta.explicitDates.length > 0 || !recentDateFallbackPrompt
-        ? userPrompt
-        : `${userPrompt}\n${recentDateFallbackPrompt}`;
-    const combinedDateMeta = extractRequestedConsumptionDatesWithMeta(
-      combinedDatePrompt,
-      riyadhCtx
-    );
-    const explicitDateSet = new Set(combinedDateMeta.explicitDates);
+  // Fast-path for greetings & small talk: zero heavy DB queries
+  if (isSmallTalkGreeting(userPrompt)) {
+    return context;
+  }
 
-    // Pre-compute explicit dates + todayRiyadh + yesterdayRiyadh + operational T+2 date
-    const prioritizedDates: string[] = [];
-    const pushUniqueDate = (d: string) => {
-      if (d && !prioritizedDates.includes(d)) prioritizedDates.push(d);
-    };
-    for (const d of combinedDateMeta.explicitDates) pushUniqueDate(d);
-    pushUniqueDate(riyadhCtx.todayRiyadh);
-    pushUniqueDate(riyadhCtx.yesterdayRiyadh);
-    pushUniqueDate(riyadhCtx.operationalTargetDate);
-    for (const d of combinedDateMeta.allDates) pushUniqueDate(d);
+  const directDateMeta = extractRequestedConsumptionDatesWithMeta(userPrompt, riyadhCtx);
+  const intents = classifyPromptDataIntents(
+    userPrompt,
+    directDateMeta.explicitDates.length > 0
+  );
 
-    const requestedDates = prioritizedDates.slice(0, 10);
+  if (intents.needsStaff) {
+    context.staff_directory = await loadStaffDirectoryContext(supabaseAdmin);
+  }
 
-    const [
-      { data: items },
-      { data: logs },
-      { data: recentHistRows },
-      { data: deductionLogs },
-      itemizedBundlesMap,
-    ] = await Promise.all([
-      supabaseAdmin
-        .from('inventory_items')
-        .select(
-          'item_code, item_name_ar, item_name_en, current_stock, main_stock, production_stock, reorder_level, cost_per_unit, category_ar, units_per_carton, is_admin_only'
-        )
-        .order('item_code', { ascending: true }),
-      supabaseAdmin
-        .from('manual_adjustments_log')
-        .select('id, item_code, adjustment_type, quantity, reason, notes, employee_name, created_at')
-        .order('created_at', { ascending: false })
-        .limit(12),
-      supabaseAdmin
-        .from('inventory_consumption_history')
-        .select('item_code, target_date, balance_before, quantity_consumed, balance_after, created_at')
-        .order('target_date', { ascending: false })
-        .limit(180),
-      supabaseAdmin
-        .from('daily_deduction_logs')
-        .select('target_date, status, executed_at, executed_by_system')
-        .order('target_date', { ascending: false })
-        .limit(10),
-      getItemizedConsumptionForDates(requestedDates, user.isAdmin, supabaseAdmin),
-    ]);
+  if (canInventory && intents.needsInventory) {
+    // Fetch inventory_items ONCE (never duplicated in consumptionEngine)
+    const { data: items } = await supabaseAdmin
+      .from('inventory_items')
+      .select(
+        'item_code, item_name_ar, item_name_en, current_stock, main_stock, production_stock, reorder_level, cost_per_unit, category_ar, units_per_carton, is_admin_only'
+      )
+      .order('item_code', { ascending: true });
 
     const rawItems = Array.isArray(items) ? items : [];
     const hiddenAdminCodes = new Set(
@@ -513,11 +534,6 @@ export async function buildRbacLiveContext(
     );
     const activeItems = rawItems.filter((it) => it.is_admin_only !== true);
 
-    const recentLogs = (Array.isArray(logs) ? logs : []).filter(
-      (log) =>
-        user.isAdmin ||
-        !hiddenAdminCodes.has(String(log.item_code || '').trim().toUpperCase())
-    );
     const getAgentTotalStock = (it: Record<string, unknown>) =>
       it.main_stock != null || it.production_stock != null
         ? Number(it.main_stock ?? 0) + Number(it.production_stock ?? 0)
@@ -534,126 +550,196 @@ export async function buildRbacLiveContext(
       return reorder > 0 && stock > reorder && stock <= reorder * 1.2;
     });
 
-    const formattedDeductionRuns = (Array.isArray(deductionLogs) ? deductionLogs : []).map((d) => ({
-      target_date: String(d.target_date || '').slice(0, 10),
-      status: String(d.status || ''),
-      executed_at_riyadh: formatRiyadhTimestamp(
-        typeof d.executed_at === 'string' ? d.executed_at : null
-      ),
-      executed_by_system: Boolean(d.executed_by_system),
-    }));
+    let recentLogs: Array<Record<string, unknown>> = [];
+    let consumptionAnalytics: Record<string, unknown> | undefined;
 
-    const ranTodayRun =
-      formattedDeductionRuns.find(
-        (d) => d.executed_at_riyadh && d.executed_at_riyadh.startsWith(riyadhCtx.todayRiyadh)
-      ) || null;
+    if (intents.needsConsumption) {
+      const combinedDatePrompt =
+        directDateMeta.explicitDates.length > 0 || !recentDateFallbackPrompt
+          ? userPrompt
+          : `${userPrompt}\n${recentDateFallbackPrompt}`;
+      const combinedDateMeta = extractRequestedConsumptionDatesWithMeta(
+        combinedDatePrompt,
+        riyadhCtx
+      );
+      const explicitDateSet = new Set(combinedDateMeta.explicitDates);
 
-    const requestedDatesSummary = requestedDates.map((dateStr) => {
-      const bundle = itemizedBundlesMap.get(dateStr) || {
-        target_date: dateStr,
-        total_units_consumed: 0,
-        has_records: false,
-        packaging_orders_count: 0,
-        boq_total_meals: 0,
-        primary_source: 'لا توجد بيانات' as const,
-        items: [],
+      const prioritizedDates: string[] = [];
+      const pushUniqueDate = (d: string) => {
+        if (d && !prioritizedDates.includes(d)) prioritizedDates.push(d);
       };
+      for (const d of combinedDateMeta.explicitDates) pushUniqueDate(d);
+      pushUniqueDate(riyadhCtx.todayRiyadh);
+      pushUniqueDate(riyadhCtx.yesterdayRiyadh);
+      pushUniqueDate(riyadhCtx.operationalTargetDate);
+      for (const d of combinedDateMeta.allDates) pushUniqueDate(d);
 
-      let clarificationAr = '';
-      if (bundle.total_units_consumed === 0) {
-        clarificationAr = `لا توجد طلبات أو استهلاك مسجل ليوم ${dateStr} (الكمية 0).`;
-      } else if (bundle.primary_source === 'حساب مباشر من فواتير تكرار') {
-        clarificationAr = `تم الحساب حياً مباشرة من تقارير تكرار (techrar_packaging_report + techrar_boq + bom_packaging) لتاريخ target_date=${dateStr} لأن سجل الخصم اليومي المجدول لم يُدرج بعد.`;
-      } else if (dateStr === riyadhCtx.todayRiyadh && ranTodayRun) {
-        clarificationAr = `سجل ${dateStr} من سجل الخصم المجدول، بينما تشغيل الخصم الصباحي اليوم كان لتاريخ T+2 (${ranTodayRun.target_date}).`;
-      }
+      const requestedDates = prioritizedDates.slice(0, 6);
 
-      const itemsFormatted = bundle.items.map((it) => ({
-        item_code: it.item_code,
-        item_name_ar: it.item_name_ar,
-        consumed_quantity: it.consumed_quantity,
-        quantity_consumed: it.consumed_quantity,
-        current_stock: it.current_stock,
-        main_stock: it.main_stock,
-        production_stock: it.production_stock,
-        data_source: it.data_source,
+      const [
+        { data: logs },
+        { data: recentHistRows },
+        { data: deductionLogs },
+        itemizedBundlesMap,
+      ] = await Promise.all([
+        supabaseAdmin
+          .from('manual_adjustments_log')
+          .select('id, item_code, adjustment_type, quantity, reason, notes, employee_name, created_at')
+          .order('created_at', { ascending: false })
+          .limit(12),
+        supabaseAdmin
+          .from('inventory_consumption_history')
+          .select('item_code, target_date, balance_before, quantity_consumed, balance_after, created_at')
+          .order('target_date', { ascending: false })
+          .limit(120),
+        supabaseAdmin
+          .from('daily_deduction_logs')
+          .select('target_date, status, executed_at, executed_by_system')
+          .order('target_date', { ascending: false })
+          .limit(10),
+        getItemizedConsumptionForDates(requestedDates, user.isAdmin, supabaseAdmin, {
+          inventoryItems: rawItems as Array<Record<string, unknown>>,
+        }),
+      ]);
+
+      recentLogs = (Array.isArray(logs) ? logs : []).filter(
+        (log) =>
+          user.isAdmin ||
+          !hiddenAdminCodes.has(String(log.item_code || '').trim().toUpperCase())
+      );
+
+      const formattedDeductionRuns = (Array.isArray(deductionLogs) ? deductionLogs : []).map((d) => ({
+        target_date: String(d.target_date || '').slice(0, 10),
+        status: String(d.status || ''),
+        executed_at_riyadh: formatRiyadhTimestamp(
+          typeof d.executed_at === 'string' ? d.executed_at : null
+        ),
+        executed_by_system: Boolean(d.executed_by_system),
       }));
 
-      return {
-        target_date: dateStr,
-        is_explicitly_requested: explicitDateSet.has(dateStr),
-        is_today_riyadh: dateStr === riyadhCtx.todayRiyadh,
-        is_yesterday_riyadh: dateStr === riyadhCtx.yesterdayRiyadh,
-        is_operational_t_plus_2: dateStr === riyadhCtx.operationalTargetDate,
-        has_records: bundle.has_records,
-        data_source: bundle.primary_source,
-        source_label_ar: bundle.primary_source,
-        packaging_orders_count: bundle.packaging_orders_count,
-        boq_total_meals: bundle.boq_total_meals,
-        total_units_consumed: bundle.total_units_consumed,
-        items: itemsFormatted,
-        ...(clarificationAr ? { clarification_ar: clarificationAr } : {}),
-      };
-    });
+      const ranTodayRun =
+        formattedDeductionRuns.find(
+          (d) => d.executed_at_riyadh && d.executed_at_riyadh.startsWith(riyadhCtx.todayRiyadh)
+        ) || null;
 
-    const markdownDateSet = new Set<string>();
-    const markdownBundles: Array<{ bundle: DateConsumptionBundle; label?: string }> = [];
-    const addMarkdownDate = (dateStr: string, label?: string) => {
-      if (!dateStr || markdownDateSet.has(dateStr)) return;
-      const bundle = itemizedBundlesMap.get(dateStr);
-      if (bundle) {
-        markdownDateSet.add(dateStr);
-        markdownBundles.push({ bundle, label });
-      }
-    };
-    for (const d of combinedDateMeta.explicitDates) {
-      addMarkdownDate(d, 'تاريخ مطلوب في الرسالة');
-    }
-    addMarkdownDate(riyadhCtx.todayRiyadh);
-    addMarkdownDate(riyadhCtx.yesterdayRiyadh);
-    addMarkdownDate(riyadhCtx.operationalTargetDate);
+      const requestedDatesSummary = requestedDates.map((dateStr) => {
+        const bundle = itemizedBundlesMap.get(dateStr) || {
+          target_date: dateStr,
+          total_units_consumed: 0,
+          has_records: false,
+          packaging_orders_count: 0,
+          boq_total_meals: 0,
+          primary_source: 'لا توجد بيانات' as const,
+          items: [],
+        };
 
-    const itemizedConsumptionMarkdown = formatItemizedConsumptionMarkdown(
-      markdownBundles,
-      riyadhCtx
-    );
+        let clarificationAr = '';
+        if (bundle.total_units_consumed === 0) {
+          clarificationAr = `لا توجد طلبات أو استهلاك مسجل ليوم ${dateStr} (الكمية 0).`;
+        } else if (bundle.primary_source === 'حساب مباشر من فواتير تكرار') {
+          clarificationAr = `تم الحساب حياً مباشرة من تقارير تكرار (techrar_packaging_report + techrar_boq + bom_packaging) لتاريخ target_date=${dateStr} لأن سجل الخصم اليومي المجدول لم يُدرج بعد.`;
+        } else if (dateStr === riyadhCtx.todayRiyadh && ranTodayRun) {
+          clarificationAr = `سجل ${dateStr} من سجل الخصم المجدول، بينما تشغيل الخصم الصباحي اليوم كان لتاريخ T+2 (${ranTodayRun.target_date}).`;
+        }
 
-    const recentDatesTotalsMap = new Map<
-      string,
-      { target_date: string; total_units_consumed: number; item_count: number; data_source: string }
-    >();
-    const recentHistGrouped = new Map<string, number>();
-    const recentHistItems = new Map<string, Set<string>>();
-    for (const row of Array.isArray(recentHistRows) ? recentHistRows : []) {
-      const code = String(row.item_code || '').trim().toUpperCase();
-      const td = String(row.target_date || '').trim().slice(0, 10);
-      if (!code || !td || hiddenAdminCodes.has(code)) continue;
-      recentHistGrouped.set(td, (recentHistGrouped.get(td) || 0) + (Number(row.quantity_consumed ?? 0) || 0));
-      const set = recentHistItems.get(td) || new Set<string>();
-      set.add(code);
-      recentHistItems.set(td, set);
-    }
-    for (const [td, total] of recentHistGrouped.entries()) {
-      recentDatesTotalsMap.set(td, {
-        target_date: td,
-        total_units_consumed: Math.round(total),
-        item_count: recentHistItems.get(td)?.size || 0,
-        data_source: 'سجل الخصم المجدول',
+        const itemsFormatted = bundle.items.map((it) => ({
+          item_code: it.item_code,
+          item_name_ar: it.item_name_ar,
+          consumed_quantity: it.consumed_quantity,
+          quantity_consumed: it.consumed_quantity,
+          current_stock: it.current_stock,
+          main_stock: it.main_stock,
+          production_stock: it.production_stock,
+          data_source: it.data_source,
+        }));
+
+        return {
+          target_date: dateStr,
+          is_explicitly_requested: explicitDateSet.has(dateStr),
+          is_today_riyadh: dateStr === riyadhCtx.todayRiyadh,
+          is_yesterday_riyadh: dateStr === riyadhCtx.yesterdayRiyadh,
+          is_operational_t_plus_2: dateStr === riyadhCtx.operationalTargetDate,
+          has_records: bundle.has_records,
+          data_source: bundle.primary_source,
+          source_label_ar: bundle.primary_source,
+          packaging_orders_count: bundle.packaging_orders_count,
+          boq_total_meals: bundle.boq_total_meals,
+          total_units_consumed: bundle.total_units_consumed,
+          items: itemsFormatted,
+          ...(clarificationAr ? { clarification_ar: clarificationAr } : {}),
+        };
       });
-    }
-    for (const reqDateEntry of requestedDatesSummary) {
-      if (reqDateEntry.has_records && !recentDatesTotalsMap.has(reqDateEntry.target_date)) {
-        recentDatesTotalsMap.set(reqDateEntry.target_date, {
-          target_date: reqDateEntry.target_date,
-          total_units_consumed: reqDateEntry.total_units_consumed,
-          item_count: reqDateEntry.items.length,
-          data_source: reqDateEntry.data_source,
+
+      const markdownDateSet = new Set<string>();
+      const markdownBundles: Array<{ bundle: DateConsumptionBundle; label?: string }> = [];
+      const addMarkdownDate = (dateStr: string, label?: string) => {
+        if (!dateStr || markdownDateSet.has(dateStr)) return;
+        const bundle = itemizedBundlesMap.get(dateStr);
+        if (bundle) {
+          markdownDateSet.add(dateStr);
+          markdownBundles.push({ bundle, label });
+        }
+      };
+      for (const d of combinedDateMeta.explicitDates) {
+        addMarkdownDate(d, 'تاريخ مطلوب في الرسالة');
+      }
+      addMarkdownDate(riyadhCtx.todayRiyadh);
+      addMarkdownDate(riyadhCtx.yesterdayRiyadh);
+      addMarkdownDate(riyadhCtx.operationalTargetDate);
+
+      const itemizedConsumptionMarkdown = formatItemizedConsumptionMarkdown(
+        markdownBundles,
+        riyadhCtx
+      );
+
+      const recentDatesTotalsMap = new Map<
+        string,
+        { target_date: string; total_units_consumed: number; item_count: number; data_source: string }
+      >();
+      const recentHistGrouped = new Map<string, number>();
+      const recentHistItems = new Map<string, Set<string>>();
+      for (const row of Array.isArray(recentHistRows) ? recentHistRows : []) {
+        const code = String(row.item_code || '').trim().toUpperCase();
+        const td = String(row.target_date || '').trim().slice(0, 10);
+        if (!code || !td || hiddenAdminCodes.has(code)) continue;
+        recentHistGrouped.set(td, (recentHistGrouped.get(td) || 0) + (Number(row.quantity_consumed ?? 0) || 0));
+        const set = recentHistItems.get(td) || new Set<string>();
+        set.add(code);
+        recentHistItems.set(td, set);
+      }
+      for (const [td, total] of recentHistGrouped.entries()) {
+        recentDatesTotalsMap.set(td, {
+          target_date: td,
+          total_units_consumed: Math.round(total),
+          item_count: recentHistItems.get(td)?.size || 0,
+          data_source: 'سجل الخصم المجدول',
         });
       }
+      for (const reqDateEntry of requestedDatesSummary) {
+        if (reqDateEntry.has_records && !recentDatesTotalsMap.has(reqDateEntry.target_date)) {
+          recentDatesTotalsMap.set(reqDateEntry.target_date, {
+            target_date: reqDateEntry.target_date,
+            total_units_consumed: reqDateEntry.total_units_consumed,
+            item_count: reqDateEntry.items.length,
+            data_source: reqDateEntry.data_source,
+          });
+        }
+      }
+      const recentDatesTotals = Array.from(recentDatesTotalsMap.values())
+        .sort((a, b) => b.target_date.localeCompare(a.target_date))
+        .slice(0, 7);
+
+      consumptionAnalytics = {
+        riyadh_today: riyadhCtx.todayRiyadh,
+        riyadh_yesterday: riyadhCtx.yesterdayRiyadh,
+        operational_t_plus_2_date: riyadhCtx.operationalTargetDate,
+        latest_deduction_run: formattedDeductionRuns[0] || null,
+        ran_today_morning_deduction_for: ranTodayRun?.target_date || null,
+        itemized_consumption_markdown: itemizedConsumptionMarkdown,
+        requested_dates_consumption: requestedDatesSummary,
+        recent_dates_totals: recentDatesTotals,
+      };
     }
-    const recentDatesTotals = Array.from(recentDatesTotalsMap.values())
-      .sort((a, b) => b.target_date.localeCompare(a.target_date))
-      .slice(0, 7);
 
     context.inventory = {
       total_items: activeItems.length,
@@ -682,16 +768,7 @@ export async function buildRbacLiveContext(
         reorder_level: Number(it.reorder_level ?? 0),
         cost_per_unit: Number(it.cost_per_unit ?? 0),
       })),
-      consumption_analytics: {
-        riyadh_today: riyadhCtx.todayRiyadh,
-        riyadh_yesterday: riyadhCtx.yesterdayRiyadh,
-        operational_t_plus_2_date: riyadhCtx.operationalTargetDate,
-        latest_deduction_run: formattedDeductionRuns[0] || null,
-        ran_today_morning_deduction_for: ranTodayRun?.target_date || null,
-        itemized_consumption_markdown: itemizedConsumptionMarkdown,
-        requested_dates_consumption: requestedDatesSummary,
-        recent_dates_totals: recentDatesTotals,
-      },
+      ...(consumptionAnalytics ? { consumption_analytics: consumptionAnalytics } : {}),
       ...(user.isAdmin
         ? {
             staging_items_excluded_from_shortages: rawItems
@@ -703,31 +780,52 @@ export async function buildRbacLiveContext(
               })),
           }
         : {}),
-      recent_manual_adjustments: recentLogs,
+      ...(recentLogs.length > 0 ? { recent_manual_adjustments: recentLogs } : {}),
     };
   }
 
-  if (canSuppliers) {
-    const [{ data: suppliers }, { data: supplierItems }, { data: pos }, { data: payments }] =
-      await Promise.all([
-        supabaseAdmin
-          .from('suppliers')
-          .select('id, name_ar, name_en, delivery_time_hours, rating, phone_number'),
-        supabaseAdmin
-          .from('supplier_items')
-          .select('supplier_id, inventory_item_code, price, is_available'),
-        supabaseAdmin
-          .from('purchase_orders')
-          .select(
-            'id, po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at, created_by, received_quantity, payment_type, items'
-          )
-          .order('created_at', { ascending: false })
-          .limit(60),
-        supabaseAdmin
-          .from('po_payments')
-          .select('id, po_number, supplier_id, title, amount, due_date, status, paid_at, created_at, notes')
-          .order('created_at', { ascending: false }),
-      ]);
+  if (canSuppliers && intents.needsSuppliers) {
+    const [
+      { data: suppliers },
+      { data: supplierItems },
+      { data: pos },
+      { data: openPayments },
+      { data: recentPayments },
+    ] = await Promise.all([
+      supabaseAdmin
+        .from('suppliers')
+        .select('id, name_ar, name_en, delivery_time_hours, rating, phone_number'),
+      supabaseAdmin
+        .from('supplier_items')
+        .select('supplier_id, inventory_item_code, price, is_available'),
+      supabaseAdmin
+        .from('purchase_orders')
+        .select(
+          'id, po_number, supplier_id, inventory_item_code, quantity, total_cost, status, created_at, created_by, received_quantity, payment_type, items'
+        )
+        .order('created_at', { ascending: false })
+        .limit(40),
+      supabaseAdmin
+        .from('po_payments')
+        .select('id, po_number, supplier_id, title, amount, due_date, status, paid_at, created_at, notes')
+        .neq('status', 'paid')
+        .order('due_date', { ascending: true }),
+      supabaseAdmin
+        .from('po_payments')
+        .select('id, po_number, supplier_id, title, amount, due_date, status, paid_at, created_at, notes')
+        .order('created_at', { ascending: false })
+        .limit(20),
+    ]);
+
+    const seenPayIds = new Set<string>();
+    const payments: Array<Record<string, unknown>> = [];
+    for (const row of [...(openPayments || []), ...(recentPayments || [])]) {
+      const id = String(row.id || '');
+      if (id && !seenPayIds.has(id)) {
+        seenPayIds.add(id);
+        payments.push(row as Record<string, unknown>);
+      }
+    }
 
     const supplierList = Array.isArray(suppliers) ? suppliers : [];
     const supplierMap = new Map(supplierList.map((s) => [s.id, s]));
@@ -2143,10 +2241,12 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
       ? `اقرأ البيانات الموجودة في هذا المرفق (${normalizedAttachments[0]?.name || attachment?.name || 'صورة/مستند'}) بالتفصيل.`
       : '');
 
-  // Priority 1: Gemini Multimodal Vision & Text (2.5 Flash -> 2.0 Flash)
+  // Priority 1: Gemini Multimodal Vision & Text (2.5 Flash -> 2.0 Flash only on 429/503/timeout, 8000ms cap)
   if (process.env.GEMINI_API_KEY) {
     const geminiModels = ['gemini-2.5-flash', 'gemini-2.0-flash'];
-    for (const geminiModel of geminiModels) {
+    for (let i = 0; i < geminiModels.length; i += 1) {
+      const geminiModel = geminiModels[i];
+      let timeout: ReturnType<typeof setTimeout> | undefined;
       try {
         const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent?key=${encodeURIComponent(
           process.env.GEMINI_API_KEY
@@ -2163,7 +2263,7 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
         parts.push({ text: effectivePrompt });
 
         const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 18000);
+        timeout = setTimeout(() => controller.abort(), 8000);
         const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2191,25 +2291,29 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
               return finalizeResult(parsed, geminiModel);
             }
           }
+        } else if (res.status !== 429 && res.status !== 503) {
+          // Do not waste another 8s on Gemini fallback if non-transient error
+          break;
         }
       } catch (err) {
+        if (timeout) clearTimeout(timeout);
         console.warn(`[ZahiAgent] ${geminiModel} failed:`, err instanceof Error ? err.message : err);
       }
     }
   }
 
-  // Priority 2: OpenRouter fallback
+  // Priority 2: OpenRouter fallback (maxRetries: 0, 8000ms cap, max 2 models)
   if (process.env.OPENROUTER_API_KEY) {
     try {
       const openrouter = new OpenAI({
         baseURL: 'https://openrouter.ai/api/v1',
         apiKey: process.env.OPENROUTER_API_KEY,
-        timeout: 10000,
+        timeout: 8000,
+        maxRetries: 0,
       });
       const candidateModels = [
         'google/gemini-2.5-flash',
         'meta-llama/llama-3.3-70b-instruct:free',
-        'meta-llama/llama-3-8b-instruct:free',
       ];
       for (const model of candidateModels) {
         try {
@@ -2253,13 +2357,14 @@ ${historySummary || 'لا توجد رسائل سابقة'}`;
     }
   }
 
-  // Priority 3: DeepSeek fallback (text only)
+  // Priority 3: DeepSeek fallback (text only, maxRetries: 0, 8000ms cap)
   if (process.env.DEEPSEEK_API_KEY && normalizedAttachments.length === 0) {
     try {
       const deepseek = new OpenAI({
         baseURL: 'https://api.deepseek.com',
         apiKey: process.env.DEEPSEEK_API_KEY,
-        timeout: 10000,
+        timeout: 8000,
+        maxRetries: 0,
       });
       const completion = await deepseek.chat.completions.create({
         model: 'deepseek-chat',
@@ -2518,6 +2623,8 @@ export async function runZahiAgentTurn(params: {
           );
 
           const sanitizedPayload: Record<string, unknown> = {
+            user_id: user.id,
+            requested_by_username: user.username,
             username: cleanUsername,
             password_hash: passwordHash,
             password_masked: '••••••',
@@ -2578,6 +2685,8 @@ export async function runZahiAgentTurn(params: {
 
       const enrichedPayload: Record<string, unknown> = {
         ...(proposed.payload || {}),
+        user_id: user.id,
+        requested_by_username: user.username,
         summary_ar: proposed.summary_ar || proposed.payload?.summary_ar,
         estimated_amount_sar: estAmount,
         quantity: estQty,
@@ -2627,7 +2736,10 @@ export async function runZahiAgentTurn(params: {
     actionStatus,
   });
 
-  const refreshedMessages = await fetchUnifiedConversation(supabaseAdmin, user, 60);
+  // Skip re-fetching 60 historical messages for Telegram responses (reduces DB load);
+  // for Web UI return last 20 messages.
+  const refreshedMessages =
+    channel === 'telegram' ? [] : await fetchUnifiedConversation(supabaseAdmin, user, 20);
 
   return {
     success: true,
@@ -2676,14 +2788,43 @@ export async function handlePendingActionDecision(params: {
 
   const pendingAction = actionRow as PendingActionRecord;
 
-  if (!executor.isAdmin && !canUserExecuteActionType(executor, pendingAction.action_type)) {
-    return {
-      httpStatus: 403,
-      success: false,
-      status: 'forbidden',
-      message:
-        '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
-    };
+  // Ownership check: non-admin users can only approve/cancel their own pending actions
+  if (!executor.isAdmin) {
+    const actionPayload = (pendingAction.payload || {}) as Record<string, unknown>;
+    const payloadUserId = String(actionPayload.user_id || '').trim();
+    const payloadReqUser = String(actionPayload.requested_by_username || '').trim().toLowerCase();
+    const execNameLower = String(pendingAction.executor_name || '').trim().toLowerCase();
+    const executorNames = new Set(
+      [executor.displayName, executor.username]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const ownsByUserId = Boolean(payloadUserId) && payloadUserId === executor.id;
+    const ownsByUsername =
+      Boolean(payloadReqUser) && payloadReqUser === String(executor.username || '').trim().toLowerCase();
+    const ownsByLegacyMeta =
+      !payloadUserId &&
+      ((Boolean(execNameLower) && executorNames.has(execNameLower)) ||
+        (Boolean(executor.telegramChatId) && pendingAction.chat_id === executor.telegramChatId));
+
+    if (!ownsByUserId && !ownsByUsername && !ownsByLegacyMeta) {
+      return {
+        httpStatus: 403,
+        success: false,
+        status: 'forbidden',
+        message: '⛔ عذراً، لا يمكنك اعتماد أو إلغاء عملية معلقة تخص موظفاً آخر.',
+      };
+    }
+
+    if (!canUserExecuteActionType(executor, pendingAction.action_type)) {
+      return {
+        httpStatus: 403,
+        success: false,
+        status: 'forbidden',
+        message:
+          '⛔ عذراً، لا تملك صلاحية تنفيذ هذا الطلب أو الاطلاع على هذه البيانات حسب دورك في النظام.',
+      };
+    }
   }
 
   if (String(pendingAction.status || '').toLowerCase() !== 'pending') {

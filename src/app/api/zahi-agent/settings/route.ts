@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
-import { isAdminRole, normalizePermissions } from '@/lib/permissions';
+import { isAdminRole } from '@/lib/permissions';
 import {
   normalizeAutonomyLevel,
   sanitizePendingActionForClient,
@@ -41,6 +41,16 @@ export async function GET() {
       return NextResponse.json({ success: false, error: 'غير مصرح بالدخول' }, { status: 401 });
     }
 
+    const callerRole = String(session.user.role || '').trim();
+    const isAdmin = isAdminRole(callerRole);
+    const callerId = String(session.user.id || '').trim();
+    const callerUsername = String(session.user.username || '').trim().toLowerCase();
+    const callerDisplayNames = new Set(
+      [session.user.name_ar, session.user.name_en, session.user.name, session.user.username]
+        .map((v) => String(v || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+
     const supabaseAdmin = getSupabaseAdmin();
 
     const [{ data: settingsRow, error: settingsErr }, { data: latestActions, error: actionErr }] =
@@ -54,7 +64,7 @@ export async function GET() {
           .from('telegram_pending_actions')
           .select('*')
           .order('created_at', { ascending: false })
-          .limit(1),
+          .limit(isAdmin ? 1 : 25),
       ]);
 
     if (settingsErr) {
@@ -62,6 +72,27 @@ export async function GET() {
     }
     if (actionErr) {
       console.warn('[GET /api/zahi-agent/settings] action warning:', actionErr.message);
+    }
+
+    let scopedLatestAction: PendingActionRecord | null = null;
+    if (Array.isArray(latestActions) && latestActions.length > 0) {
+      if (isAdmin) {
+        scopedLatestAction = latestActions[0] as PendingActionRecord;
+      } else {
+        const matched = (latestActions as PendingActionRecord[]).find((row) => {
+          const payload = (row.payload || {}) as Record<string, unknown>;
+          const payloadUserId = String(payload.user_id || '').trim();
+          const payloadUsername = String(
+            payload.requested_by_username || payload.username || ''
+          ).trim().toLowerCase();
+          if (payloadUserId && callerId && payloadUserId === callerId) return true;
+          if (payloadUsername && callerUsername && payloadUsername === callerUsername) return true;
+          const execName = String(row.executor_name || '').trim().toLowerCase();
+          if (execName && callerDisplayNames.has(execName)) return true;
+          return false;
+        });
+        scopedLatestAction = matched || null;
+      }
     }
 
     let resolvedSettings = settingsRow;
@@ -86,10 +117,9 @@ export async function GET() {
     return NextResponse.json({
       success: true,
       settings: sanitizeSettingsRow(resolvedSettings as Record<string, unknown> | null),
-      latestAction:
-        Array.isArray(latestActions) && latestActions.length > 0
-          ? sanitizePendingActionForClient(latestActions[0] as PendingActionRecord)
-          : null,
+      latestAction: scopedLatestAction
+        ? sanitizePendingActionForClient(scopedLatestAction)
+        : null,
     });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : 'تعذر تحميل إعدادات الوكيل';
@@ -105,14 +135,10 @@ export async function PATCH(req: Request) {
     }
 
     const callerRole = String(session.user.role || '').trim();
-    const callerPerms = normalizePermissions(
-      session.user.permissions,
-      session.user.allowed_sections
-    );
 
-    if (!isAdminRole(callerRole) && !callerPerms.includes('dashboard')) {
+    if (!isAdminRole(callerRole)) {
       return NextResponse.json(
-        { success: false, error: 'غير مصرح بتعديل مستوى تحكم الوكيل' },
+        { success: false, error: 'تعديل مستوى تحكم الوكيل مقتصر على مسؤولي النظام (ADMIN / SUPERADMIN) فقط' },
         { status: 403 }
       );
     }

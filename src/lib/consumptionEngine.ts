@@ -160,7 +160,10 @@ export async function computeLiveConsumptionStatsForDates(
 export async function getItemizedConsumptionForDates(
   dates: string[],
   includeAdminOnly: boolean,
-  supabaseClient?: ReturnType<typeof getSupabaseAdmin>
+  supabaseClient?: ReturnType<typeof getSupabaseAdmin>,
+  prefetched?: {
+    inventoryItems?: Array<Record<string, unknown>>;
+  }
 ): Promise<Map<string, DateConsumptionBundle>> {
   const supabase = supabaseClient || getSupabaseAdmin();
   const cleanDates = Array.from(
@@ -172,10 +175,14 @@ export async function getItemizedConsumptionForDates(
     return output;
   }
 
+  const invPromise = prefetched?.inventoryItems
+    ? Promise.resolve({ data: prefetched.inventoryItems, error: null })
+    : supabase
+        .from('inventory_items')
+        .select('item_code, item_name_ar, current_stock, main_stock, production_stock, is_admin_only');
+
   const [{ data: invRows, error: invErr }, { data: histRows, error: histErr }] = await Promise.all([
-    supabase
-      .from('inventory_items')
-      .select('item_code, item_name_ar, current_stock, main_stock, production_stock, is_admin_only'),
+    invPromise,
     supabase
       .from('inventory_consumption_history')
       .select('item_code, target_date, quantity_consumed, id')

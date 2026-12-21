@@ -4,6 +4,34 @@ import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { logSessionAuditAction } from '@/lib/auditLog';
+import { isAdminRole, normalizePermissions } from '@/lib/permissions';
+
+async function authorizePoPaymentsSession() {
+  const session = await getServerSession(authOptions).catch(() => null);
+  if (!session?.user) {
+    return {
+      ok: false as const,
+      response: NextResponse.json(
+        { error: 'غير مصرح بالدخول — يرجى تسجيل الدخول أولاً' },
+        { status: 401 }
+      ),
+    };
+  }
+  const role = String(session.user.role || '').trim();
+  const perms = normalizePermissions(session.user.permissions, session.user.allowed_sections);
+  const allowed =
+    isAdminRole(role) || role.toUpperCase() === 'FINANCE' || perms.includes('suppliers');
+  if (!allowed) {
+    return {
+      ok: false as const,
+      response: NextResponse.json(
+        { error: 'ليس لديك صلاحية الوصول إلى دفعات الموردين' },
+        { status: 403 }
+      ),
+    };
+  }
+  return { ok: true as const, session };
+}
 
 function isMissingTableOrColumn(err: { code?: string; message?: string } | null): boolean {
   if (!err) return false;
@@ -33,6 +61,9 @@ function poNumberToTicketSubscriptionId(poNumber: string): string {
 
 export async function GET(req: Request) {
   try {
+    const auth = await authorizePoPaymentsSession();
+    if (!auth.ok) return auth.response;
+
     const { searchParams } = new URL(req.url);
     const poNumber = (searchParams.get('po_number') || '').trim();
     const supplierId = (searchParams.get('supplier_id') || '').trim();
@@ -93,7 +124,10 @@ export async function GET(req: Request) {
 
 export async function POST(req: Request) {
   try {
-    const session = await getServerSession(authOptions).catch(() => null);
+    const auth = await authorizePoPaymentsSession();
+    if (!auth.ok) return auth.response;
+    const { session } = auth;
+
     const body = await req.json().catch(() => ({}));
     const action = String(body?.action || 'create').trim();
     const supabaseAdmin = getSupabaseAdmin();
@@ -571,13 +605,9 @@ export async function POST(req: Request) {
 
 export async function PATCH(req: Request) {
   try {
-    const session = await getServerSession(authOptions).catch(() => null);
-    if (!session || !session.user) {
-      return NextResponse.json(
-        { error: 'غير مصرح بتعديل الدفعة بدون جلسة مستخدم موثقة' },
-        { status: 401 }
-      );
-    }
+    const auth = await authorizePoPaymentsSession();
+    if (!auth.ok) return auth.response;
+    const { session } = auth;
 
     const body = await req.json();
     const id = String(body?.id || '').trim();
@@ -716,13 +746,9 @@ export async function PATCH(req: Request) {
 
 export async function DELETE(req: Request) {
   try {
-    const session = await getServerSession(authOptions).catch(() => null);
-    if (!session || !session.user) {
-      return NextResponse.json(
-        { error: 'غير مصرح بحذف الدفعة بدون جلسة مستخدم موثقة' },
-        { status: 401 }
-      );
-    }
+    const auth = await authorizePoPaymentsSession();
+    if (!auth.ok) return auth.response;
+    const { session } = auth;
 
     const { searchParams } = new URL(req.url);
     const id = (searchParams.get('id') || '').trim();

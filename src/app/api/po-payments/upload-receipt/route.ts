@@ -2,6 +2,8 @@ import { NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth/next';
 import { authOptions } from '@/lib/auth';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
+import { isAdminRole, normalizePermissions } from '@/lib/permissions';
+import { validateUploadedFileBuffer } from '@/lib/fileUploadValidation';
 
 export async function POST(req: Request) {
   try {
@@ -13,6 +15,17 @@ export async function POST(req: Request) {
       );
     }
 
+    const role = String(session.user.role || '').trim();
+    const perms = normalizePermissions(session.user.permissions, session.user.allowed_sections);
+    const isAuthorized =
+      isAdminRole(role) || role.toUpperCase() === 'FINANCE' || perms.includes('suppliers');
+    if (!isAuthorized) {
+      return NextResponse.json(
+        { error: 'ليس لديك صلاحية رفع إيصالات دفعات الموردين' },
+        { status: 403 }
+      );
+    }
+
     const formData = await req.formData().catch(() => null);
     const file = formData?.get('file');
     const poNumber = String(formData?.get('poNumber') || 'po').trim();
@@ -21,29 +34,17 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: 'يرجى تحديد ملف الإيصال أولاً' }, { status: 400 });
     }
 
-    const isImage = file.type.startsWith('image/');
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!isImage && !isPdf) {
-      return NextResponse.json(
-        { error: 'صيغة الملف غير مدعومة — يرجى رفع صورة (PNG/JPG/WEBP) أو PDF' },
-        { status: 400 }
-      );
+    const arrayBuffer = await file.arrayBuffer();
+    const buffer = Buffer.from(arrayBuffer);
+    const validation = validateUploadedFileBuffer(buffer, file.type, file.name);
+    if (!validation.ok) {
+      return NextResponse.json({ error: validation.error }, { status: validation.status });
     }
 
     const cleanPo = poNumber.replace(/[^a-zA-Z0-9_-]/g, '') || 'po';
-    const rawExt =
-      file.name && file.name.includes('.')
-        ? file.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() ||
-          (isPdf ? 'pdf' : 'jpg')
-        : isPdf
-          ? 'pdf'
-          : 'jpg';
     const safeRandom = Math.random().toString(36).slice(2, 8);
-    const objectPath = `receipts/receipt-${cleanPo}-${Date.now()}-${safeRandom}.${rawExt}`;
-
-    const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    const contentType = isPdf ? 'application/pdf' : file.type || 'image/jpeg';
+    const objectPath = `receipts/receipt-${cleanPo}-${Date.now()}-${safeRandom}.${validation.extension}`;
+    const contentType = validation.mimeType;
 
     const supabaseAdmin = getSupabaseAdmin();
     const { data, error } = await supabaseAdmin.storage

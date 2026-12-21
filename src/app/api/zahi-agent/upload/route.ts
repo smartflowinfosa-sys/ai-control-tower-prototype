@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin } from '@/lib/supabaseAdmin';
 import { getAuthenticatedAgentUser } from '@/lib/zahiAgentServer';
+import { validateUploadedFileBuffer } from '@/lib/fileUploadValidation';
 
 export async function POST(req: Request) {
   try {
@@ -15,35 +16,20 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: false, error: 'يرجى إرفاق صورة أو ملف PDF' }, { status: 400 });
     }
 
-    const isImage = file.type.startsWith('image/');
-    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-    if (!isImage && !isPdf) {
-      return NextResponse.json(
-        { success: false, error: 'الصيغ المدعومة فقط هي الصور (PNG/JPG/WEBP) وملفات PDF.' },
-        { status: 400 }
-      );
-    }
-
-    if (file.size > 10 * 1024 * 1024) {
-      return NextResponse.json(
-        { success: false, error: 'الحد الأقصى لحجم الملف المرفق هو 10 ميجابايت.' },
-        { status: 400 }
-      );
-    }
-
-    const rawExt =
-      file.name.includes('.')
-        ? file.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || (isPdf ? 'pdf' : 'jpg')
-        : isPdf
-          ? 'pdf'
-          : 'jpg';
-    const randomPart = Math.random().toString(36).slice(2, 8);
-    const safeUserId = user.id.replace(/[^a-zA-Z0-9_-]/g, '');
-    const objectPath = `zahi-agent/${safeUserId}-${Date.now()}-${randomPart}.${rawExt}`;
-
     const arrayBuffer = await file.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
-    const contentType = isPdf ? 'application/pdf' : file.type || 'image/jpeg';
+    const validation = validateUploadedFileBuffer(buffer, file.type, file.name);
+    if (!validation.ok) {
+      return NextResponse.json(
+        { success: false, error: validation.error },
+        { status: validation.status }
+      );
+    }
+
+    const randomPart = Math.random().toString(36).slice(2, 8);
+    const safeUserId = user.id.replace(/[^a-zA-Z0-9_-]/g, '');
+    const objectPath = `zahi-agent/${safeUserId}-${Date.now()}-${randomPart}.${validation.extension}`;
+    const contentType = validation.mimeType;
 
     const supabaseAdmin = getSupabaseAdmin();
     const { data, error } = await supabaseAdmin.storage
