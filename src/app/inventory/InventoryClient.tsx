@@ -9,6 +9,8 @@ import Link from 'next/link';
 import GlassSelect from '@/components/common/GlassSelect';
 import EnglishDatePicker from '@/components/common/EnglishDatePicker';
 import WarehouseStocktakePanel from '@/components/inventory/WarehouseStocktakePanel';
+import IncomingStockModal from '@/components/inventory/IncomingStockModal';
+import StockReconciliationView from '@/components/inventory/StockReconciliationView';
 import {
   STANDARD_ITEM_CODES,
   compareItemCodes,
@@ -19,7 +21,7 @@ import {
 } from '@/constants/inventoryCodes';
 import { triggerLowStockEmail } from '@/lib/notifications';
 import { computeInventoryStockHealth } from '@/lib/inventoryHealth';
-import { Building2, Check, X, AlertTriangle, RefreshCw, PackageCheck, UploadCloud, FileText, CheckCircle2, Loader2, ArrowUpRight, Sparkles, ArrowUpDown, ChevronDown, Clock, Calendar, SlidersHorizontal, PlusCircle, MinusCircle, Scale, Search, Package, ShieldAlert, User, ArrowLeftRight, ClipboardCheck } from 'lucide-react';
+import { Building2, Check, X, AlertTriangle, RefreshCw, PackageCheck, PackagePlus, UploadCloud, FileText, CheckCircle2, Loader2, ArrowUpRight, Sparkles, ArrowUpDown, ChevronDown, Clock, Calendar, SlidersHorizontal, PlusCircle, MinusCircle, Scale, Search, Package, ShieldAlert, User, ArrowLeftRight, ClipboardCheck } from 'lucide-react';
 import { useSession } from 'next-auth/react';
 import { isAdminRole } from '@/lib/permissions';
 import dayjs from 'dayjs';
@@ -721,8 +723,12 @@ export default function InventoryClient({
   const [isSubmittingTransfer, setIsSubmittingTransfer] = useState<boolean>(false);
   const [transferError, setTransferError] = useState<string | null>(null);
 
-  // Electronic Stock Count (جرد المستودع الرئيسي) View Tab
-  const [activeInventoryTab, setActiveInventoryTab] = useState<'overview' | 'electronic_count'>('overview');
+  // Electronic Stock Count (جرد المستودع الرئيسي) & Admin Reconciliation View Tab
+  const [activeInventoryTab, setActiveInventoryTab] = useState<'overview' | 'electronic_count' | 'reconciliation'>('overview');
+
+  // Admin-Only Incoming Stock Entry Modal & Reconciliation Refresh Key
+  const [isIncomingStockModalOpen, setIsIncomingStockModalOpen] = useState<boolean>(false);
+  const [stockEntriesRefreshKey, setStockEntriesRefreshKey] = useState<number>(0);
 
   // Tab 1: Subscription Requests (إدارة طلبات المشتركين) State
   const [deconstructSubId, setDeconstructSubId] = useState<string>('');
@@ -2665,6 +2671,33 @@ export default function InventoryClient({
           <span>{lang === 'en' ? 'Main Warehouse Stocktake' : 'جرد المستودع الرئيسي'}</span>
         </button>
 
+        {/* Admin-Only (عبداللطيف ونوران فقط): مقارنة المدخلات بالاستهلاك + إدخال مخزون وارد */}
+        {isAdminStrict && (
+          <>
+            <button
+              type="button"
+              onClick={() => setActiveInventoryTab('reconciliation')}
+              className={`flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-extrabold transition-all cursor-pointer ${
+                activeInventoryTab === 'reconciliation'
+                  ? 'bg-gradient-to-r from-emerald-600 to-teal-500 text-white shadow-[0_0_18px_rgba(16,185,129,0.35)] border border-emerald-300/40'
+                  : 'text-emerald-200 hover:text-white hover:bg-emerald-500/15 border border-emerald-400/25'
+              }`}
+            >
+              <Scale className="w-4 h-4 shrink-0" />
+              <span>مقارنة المدخلات بالاستهلاك</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsIncomingStockModalOpen(true)}
+              className="bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 hover:border-emerald-300/70 text-emerald-100 hover:text-white font-extrabold px-3.5 py-2.5 rounded-xl transition-all text-xs sm:text-sm flex items-center gap-2 cursor-pointer active:scale-95 shadow-[0_0_14px_rgba(16,185,129,0.2)]"
+            >
+              <PackagePlus className="w-4 h-4 text-emerald-300 shrink-0" />
+              <span>إدخال مخزون وارد</span>
+            </button>
+          </>
+        )}
+
         <div className="hidden lg:block h-6 w-px bg-teal-500/20 mx-1" aria-hidden="true" />
 
         {/* 3. تعديل يدوي للمخزون */}
@@ -2726,6 +2759,16 @@ export default function InventoryClient({
           onVisibilityChanged={() => {
             void refreshLiveInventory();
           }}
+        />
+      )}
+
+      {/* ========================================================================
+          VIEW 3 (ADMIN ONLY): مقارنة المدخلات بالاستهلاك + سجل الإدخالات الدائم
+         ======================================================================== */}
+      {isAdminStrict && activeInventoryTab === 'reconciliation' && (
+        <StockReconciliationView
+          refreshKey={stockEntriesRefreshKey}
+          onOpenIncomingModal={() => setIsIncomingStockModalOpen(true)}
         />
       )}
 
@@ -5157,6 +5200,35 @@ export default function InventoryClient({
           </div>
         );
       })()}
+
+      {/* Admin-Only Incoming Stock Entry Modal (إدخال مخزون وارد) */}
+      {isAdminStrict && (
+        <IncomingStockModal
+          isOpen={isIncomingStockModalOpen}
+          onClose={() => setIsIncomingStockModalOpen(false)}
+          items={inventoryItems}
+          onSuccess={({ item_code, main_stock, current_stock, production_stock, message }) => {
+            setInventoryItems((prev) =>
+              prev.map((it) =>
+                it.item_code.toUpperCase() === item_code.toUpperCase()
+                  ? {
+                      ...it,
+                      main_stock,
+                      current_stock,
+                      production_stock,
+                    }
+                  : it
+              )
+            );
+            setStockEntriesRefreshKey((k) => k + 1);
+            void refreshLiveInventory();
+            setSuccessToast(message);
+            setTimeout(() => {
+              setSuccessToast(null);
+            }, 4500);
+          }}
+        />
+      )}
 
     </div>
   );
