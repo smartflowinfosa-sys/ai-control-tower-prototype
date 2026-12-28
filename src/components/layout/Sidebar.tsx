@@ -30,6 +30,9 @@ import {
   Video,
   ShieldCheck,
   Building2,
+  BarChart3,
+  Repeat,
+  ListChecks,
   type LucideIcon,
 } from 'lucide-react';
 import { useSession, signOut } from 'next-auth/react';
@@ -39,7 +42,8 @@ interface NavSubItem {
   href: string;
   labelKey: string;
   icon: LucideIcon;
-  sectionKey: SectionKey;
+  sectionKey?: SectionKey;
+  adminOnly?: boolean;
 }
 
 interface NavItem {
@@ -48,6 +52,7 @@ interface NavItem {
   icon: LucideIcon;
   sectionKey?: SectionKey;
   alwaysVisible?: boolean;
+  adminOnly?: boolean;
   children?: NavSubItem[];
 }
 
@@ -64,17 +69,27 @@ export default function Sidebar() {
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
   const [isCollapsed, setIsCollapsed] = useState(true);
-  const [operationsOpen, setOperationsOpen] = useState(true);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
+    'nav.operations': true,
+    'nav.techrarSubscriptions': true,
+  });
   const [prevPathname, setPrevPathname] = useState(pathname);
   const [tooltip, setTooltip] = useState<{ label: string; top: number; right?: number; left?: number } | null>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
 
-  // Auto-expand operations submenu when user navigates to any operations page
+  const toggleGroup = (key: string) => {
+    setOpenGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  // Auto-expand submenu when user navigates to a child page
   if (pathname !== prevPathname) {
     setPrevPathname(pathname);
     if (pathname?.startsWith('/operations')) {
-      setOperationsOpen(true);
+      setOpenGroups((prev) => ({ ...prev, 'nav.operations': true }));
+    }
+    if (pathname?.startsWith('/subscriptions')) {
+      setOpenGroups((prev) => ({ ...prev, 'nav.techrarSubscriptions': true }));
     }
   }
 
@@ -108,6 +123,15 @@ export default function Sidebar() {
 
   const allNavItems: NavItem[] = [
     { href: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard, sectionKey: 'dashboard' },
+    { href: '/techrar-dashboard', labelKey: 'nav.techrarDashboard', icon: BarChart3, adminOnly: true },
+    {
+      labelKey: 'nav.techrarSubscriptions',
+      icon: Repeat,
+      adminOnly: true,
+      children: [
+        { href: '/subscriptions', labelKey: 'nav.techrarSubscriptionsList', icon: ListChecks, adminOnly: true },
+      ],
+    },
     { href: '/office-360', labelKey: 'nav.office360', icon: Building2, alwaysVisible: true },
     {
       labelKey: 'nav.operations',
@@ -125,16 +149,25 @@ export default function Sidebar() {
   ];
 
   // Strict per-user visibility:
+  // - adminOnly items: strictly ADMIN / SUPERADMIN only
   // - ADMIN / SUPERADMIN: all sections visible
   // - Other users: completely hide any section not in allowed_sections
-  //   (and hide Operations parent group if neither reports_quantity nor reports_packaging is allowed)
+  //   (and hide parent group if no children are allowed)
   const navItems: NavItem[] = allNavItems.reduce<NavItem[]>((acc, item) => {
+    if (item.adminOnly) {
+      if (isSuperAdminOrAdmin) {
+        acc.push(item);
+      }
+      return acc;
+    }
     if (item.alwaysVisible || isSuperAdminOrAdmin) {
       acc.push(item);
       return acc;
     }
     if (item.children) {
-      const allowedChildren = item.children.filter((child) => canAccessSection(child.sectionKey));
+      const allowedChildren = item.children.filter(
+        (child) => !child.adminOnly && child.sectionKey && canAccessSection(child.sectionKey)
+      );
       if (allowedChildren.length > 0) {
         acc.push({ ...item, children: allowedChildren });
       }
@@ -239,8 +272,9 @@ export default function Sidebar() {
               const Icon = item.icon;
               const label = t(item.labelKey);
 
-              // Parent with children (e.g., Operations Reports)
+              // Parent with children (e.g., Subscriptions, Operations Reports)
               if (item.children) {
+                const isGroupOpen = Boolean(openGroups[item.labelKey]);
                 const isParentActive = item.children.some(
                   (child) => pathname === child.href || pathname.startsWith(child.href + '/')
                 );
@@ -249,7 +283,7 @@ export default function Sidebar() {
                   <div key={item.labelKey} className="flex flex-col">
                     <button
                       type="button"
-                      onClick={() => setOperationsOpen(!operationsOpen)}
+                      onClick={() => toggleGroup(item.labelKey)}
                       className={`w-full flex items-center justify-between gap-3 px-3 py-3 text-sm font-bold rounded-xl transition-colors cursor-pointer border ${
                         isParentActive
                           ? 'bg-white/15 border-white/30 text-white'
@@ -263,12 +297,12 @@ export default function Sidebar() {
                       <ChevronDown
                         size={16}
                         className={`text-white/60 transition-transform duration-200 shrink-0 ${
-                          operationsOpen ? 'rotate-180' : ''
+                          isGroupOpen ? 'rotate-180' : ''
                         }`}
                       />
                     </button>
 
-                    {operationsOpen && (
+                    {isGroupOpen && (
                       <div className="flex flex-col gap-1 ms-6 ps-2.5 border-s border-white/20 mt-1 mb-1">
                         {item.children.map((child) => {
                           const isChildActive = pathname === child.href || pathname.startsWith(child.href + '/');
@@ -428,7 +462,7 @@ export default function Sidebar() {
 
         <nav
           id="desktop-navigation"
-          className="flex-1 w-full flex flex-col gap-2 overflow-y-auto overflow-x-hidden p-1"
+          className="flex-1 w-full flex flex-col gap-2 overflow-y-auto overflow-x-hidden p-1 glass-scrollbar"
           aria-label={t('sidebar.mainMenu')}
           onScroll={() => setTooltip(null)}
         >
@@ -436,8 +470,9 @@ export default function Sidebar() {
             const Icon = item.icon;
             const label = t(item.labelKey);
 
-            // Item with children (e.g., Operations Reports)
+            // Item with children (e.g., Subscriptions, Operations Reports)
             if (item.children) {
+              const isGroupOpen = Boolean(openGroups[item.labelKey]);
               const isParentActive = item.children.some(
                 (child) => pathname === child.href || pathname.startsWith(child.href + '/')
               );
@@ -450,7 +485,7 @@ export default function Sidebar() {
                     type="button"
                     onClick={() => {
                       setIsCollapsed(false);
-                      setOperationsOpen(true);
+                      setOpenGroups((prev) => ({ ...prev, [item.labelKey]: true }));
                     }}
                     onMouseEnter={(event) => showTooltip(event, label)}
                     onMouseLeave={() => setTooltip(null)}
@@ -474,7 +509,7 @@ export default function Sidebar() {
                 <div key={item.labelKey} className="flex flex-col">
                   <button
                     type="button"
-                    onClick={() => setOperationsOpen(!operationsOpen)}
+                    onClick={() => toggleGroup(item.labelKey)}
                     className={`w-full relative flex items-center justify-between rounded-xl transition-colors cursor-pointer border px-3 py-3 text-sm ${
                       isParentActive
                         ? 'bg-white/15 border-white/30 text-white font-bold'
@@ -488,12 +523,12 @@ export default function Sidebar() {
                     <ChevronDown
                       size={16}
                       className={`text-white/60 transition-transform duration-200 shrink-0 ${
-                        operationsOpen ? 'rotate-180' : ''
+                        isGroupOpen ? 'rotate-180' : ''
                       }`}
                     />
                   </button>
 
-                  {operationsOpen && (
+                  {isGroupOpen && (
                     <div className="flex flex-col gap-1 ms-6 ps-2.5 border-s border-white/20 mt-1 mb-1">
                       {item.children.map((child) => {
                         const isChildActive = pathname === child.href || pathname.startsWith(child.href + '/');

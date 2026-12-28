@@ -100,3 +100,31 @@ h1, h2, h3, h4, h5, h6 {
   color: rgba(255, 255, 255, 0.90) !important;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.20);
 }
+
+/* 7. Sleek Thin Dark Glassmorphism Scrollbar */
+.glass-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.30) transparent;
+}
+
+.glass-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.glass-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.glass-scrollbar::-webkit-scrollbar-thumb {
+  background: linear-gradient(180deg, rgba(148, 163, 184, 0.30), rgba(16, 185, 129, 0.26));
+  border-radius: 9999px;
+}
+
+.glass-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(180deg, rgba(148, 163, 184, 0.45), rgba(16, 185, 129, 0.50));
+}
+
+.glass-scrollbar::-webkit-scrollbar-corner {
+  background: transparent;
+}

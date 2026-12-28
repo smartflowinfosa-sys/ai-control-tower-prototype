@@ -56,6 +56,9 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Navigation & Sidebar
     'nav.dashboard': 'الرئيسية (Dashboard)',
+    'nav.techrarDashboard': 'لوحة التحكم',
+    'nav.techrarSubscriptions': 'الإشتراكات',
+    'nav.techrarSubscriptionsList': 'الإشتراكات',
     'nav.office360': 'Zahi workplace',
     'nav.exceptions': 'مركز الاستثناءات (Exceptions)',
     'nav.notifications': 'الإشعارات (Notifications)',
@@ -265,6 +268,9 @@ export const translations: Record<Language, Record<string, string>> = {
 
     // Navigation & Sidebar
     'nav.dashboard': 'Dashboard',
+    'nav.techrarDashboard': 'Control Panel',
+    'nav.techrarSubscriptions': 'Subscriptions',
+    'nav.techrarSubscriptionsList': 'Subscriptions',
     'nav.office360': 'Zahi workplace',
     'nav.exceptions': 'Exceptions Center',
     'nav.notifications': 'Notifications',
