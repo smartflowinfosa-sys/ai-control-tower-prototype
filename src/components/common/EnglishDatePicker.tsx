@@ -1,6 +1,6 @@
 "use client";
 
-import React, { type CSSProperties } from 'react';
+import React, { useRef, type CSSProperties } from 'react';
 import { Calendar, X } from 'lucide-react';
 
 export interface EnglishDatePickerProps {
@@ -50,6 +50,7 @@ export default function EnglishDatePicker({
   id,
   name,
 }: EnglishDatePickerProps) {
+  const inputRef = useRef<HTMLInputElement>(null);
   const displayDate = formatToDdMmYyyy(value);
 
   const englishNumericStyle: CSSProperties = {
@@ -57,10 +58,24 @@ export default function EnglishDatePicker({
     fontFeatureSettings: '"locl" 0, "lnum" 1, "tnum" 1',
     fontVariantNumeric: 'lining-nums tabular-nums',
     direction: 'ltr',
+    colorScheme: 'dark',
+  };
+
+  const handleWrapperClick = () => {
+    if (disabled || !inputRef.current) return;
+    inputRef.current.focus();
+    try {
+      if (typeof inputRef.current.showPicker === 'function') {
+        inputRef.current.showPicker();
+      }
+    } catch {
+      // Fallback: native input click/focus handles picker in browsers that restrict showPicker()
+    }
   };
 
   return (
     <div
+      onClick={handleWrapperClick}
       className={`relative flex items-center justify-between border rounded-xl px-3 py-2 transition-all select-none ${
         disabled
           ? 'bg-black/20 border-white/10 opacity-50 cursor-not-allowed'
@@ -68,6 +83,7 @@ export default function EnglishDatePicker({
       } ${className}`}
       style={englishNumericStyle}
       dir="ltr"
+      lang="en-GB"
     >
       <div className="flex items-center gap-2 overflow-hidden pointer-events-none">
         <Calendar className={`w-3.5 h-3.5 ${iconColor} shrink-0`} />
@@ -77,12 +93,13 @@ export default function EnglishDatePicker({
           }`}
           style={englishNumericStyle}
           dir="ltr"
+          lang="en-GB"
         >
           {displayDate || placeholder}
         </span>
       </div>
 
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1 relative z-20">
         {allowClear && !!value && !disabled && (
           <button
             type="button"
@@ -91,7 +108,7 @@ export default function EnglishDatePicker({
               e.stopPropagation();
               onChange('');
             }}
-            className="z-10 p-1 rounded-md text-white/40 hover:text-rose-300 hover:bg-white/10 transition-colors cursor-pointer"
+            className="p-1 rounded-md text-white/40 hover:text-rose-300 hover:bg-white/10 transition-colors cursor-pointer"
             title="مسح التاريخ"
             aria-label="مسح التاريخ"
           >
@@ -102,20 +119,32 @@ export default function EnglishDatePicker({
 
       {/* The invisible native date input overlayed across the entire container */}
       <input
+        ref={inputRef}
         type="date"
         id={id}
         name={name}
         dir="ltr"
-        lang="en-US"
+        lang="en-GB"
+        style={englishNumericStyle}
         value={value || ''}
         min={min}
         max={max}
         disabled={disabled}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (!disabled && typeof e.currentTarget.showPicker === 'function') {
+            try {
+              e.currentTarget.showPicker();
+            } catch {
+              // ignore if browser already opens picker natively
+            }
+          }
+        }}
         onChange={(e) => {
           const raw = toEnglishDigits(e.target.value);
           onChange(raw);
         }}
-        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed [color-scheme:dark]"
+        className="absolute inset-0 z-10 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed tabular-nums [color-scheme:dark]"
         tabIndex={disabled ? -1 : 0}
         aria-label={placeholder}
       />

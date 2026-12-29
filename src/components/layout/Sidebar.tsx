@@ -33,6 +33,7 @@ import {
   BarChart3,
   Repeat,
   ListChecks,
+  Activity,
   type LucideIcon,
 } from 'lucide-react';
 import { useSession, signOut } from 'next-auth/react';
@@ -130,6 +131,7 @@ export default function Sidebar() {
       adminOnly: true,
       children: [
         { href: '/subscriptions', labelKey: 'nav.techrarSubscriptionsList', icon: ListChecks, adminOnly: true },
+        { href: '/subscriptions/operational', labelKey: 'nav.techrarOperational', icon: Activity, adminOnly: true },
       ],
     },
     { href: '/office-360', labelKey: 'nav.office360', icon: Building2, alwaysVisible: true },
@@ -305,7 +307,10 @@ export default function Sidebar() {
                     {isGroupOpen && (
                       <div className="flex flex-col gap-1 ms-6 ps-2.5 border-s border-white/20 mt-1 mb-1">
                         {item.children.map((child) => {
-                          const isChildActive = pathname === child.href || pathname.startsWith(child.href + '/');
+                          const isChildActive =
+                            child.href === '/subscriptions'
+                              ? pathname === '/subscriptions'
+                              : pathname === child.href || pathname.startsWith(child.href + '/');
                           const ChildIcon = child.icon;
                           const childLabel = t(child.labelKey);
                           return (
@@ -531,7 +536,10 @@ export default function Sidebar() {
                   {isGroupOpen && (
                     <div className="flex flex-col gap-1 ms-6 ps-2.5 border-s border-white/20 mt-1 mb-1">
                       {item.children.map((child) => {
-                        const isChildActive = pathname === child.href || pathname.startsWith(child.href + '/');
+                        const isChildActive =
+                          child.href === '/subscriptions'
+                            ? pathname === '/subscriptions'
+                            : pathname === child.href || pathname.startsWith(child.href + '/');
                         const ChildIcon = child.icon;
                         const childLabel = t(child.labelKey);
                         return (
