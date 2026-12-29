@@ -461,7 +461,87 @@ export default function TechrarDashboardClient() {
         </div>
       </div>
 
-      {/* Row 2: 2-Column Equal Analytics Cards (الإشتراكات + طلبات الاشتراكات) */}
+      {/* Row 2: ملخص التجديد والانتهاء (4-Card Strip) */}
+      <section className="space-y-2.5">
+        <div className="flex items-center gap-2 px-1">
+          <Boxes className="w-4 h-4 text-emerald-300 shrink-0" />
+          <h3 className="text-sm font-extrabold text-white/90">
+            ملخص التجديد والانتهاء
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          {/* تنتهي هذا الشهر */}
+          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
+            <div>
+              <div className="text-xs font-bold text-amber-200/85">تنتهي هذا الشهر</div>
+              <div
+                className="text-xl sm:text-2xl font-extrabold text-white font-mono mt-1 tabular-nums"
+                dir="ltr"
+                lang="en"
+              >
+                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.expiringThisMonth) : "—"}
+              </div>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-300 shrink-0">
+              <CalendarClock className="w-5 h-5" />
+            </div>
+          </div>
+
+          {/* تنتهي الشهر القادم */}
+          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
+            <div>
+              <div className="text-xs font-bold text-sky-200/85">تنتهي الشهر القادم</div>
+              <div
+                className="text-xl sm:text-2xl font-extrabold text-white font-mono mt-1 tabular-nums"
+                dir="ltr"
+                lang="en"
+              >
+                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.expiringNextMonth) : "—"}
+              </div>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0">
+              <CalendarDays className="w-5 h-5" />
+            </div>
+          </div>
+
+          {/* جديد */}
+          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
+            <div>
+              <div className="text-xs font-bold text-emerald-200/85">جديد</div>
+              <div
+                className="text-xl sm:text-2xl font-extrabold text-emerald-300 font-mono mt-1 tabular-nums"
+                dir="ltr"
+                lang="en"
+              >
+                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.firstTimeCount) : "—"}
+              </div>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300 shrink-0">
+              <Sparkles className="w-5 h-5" />
+            </div>
+          </div>
+
+          {/* تجديد */}
+          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
+            <div>
+              <div className="text-xs font-bold text-violet-200/85">تجديد</div>
+              <div
+                className="text-xl sm:text-2xl font-extrabold text-violet-200 font-mono mt-1 tabular-nums"
+                dir="ltr"
+                lang="en"
+              >
+                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.renewalCount) : "—"}
+              </div>
+            </div>
+            <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center text-violet-300 shrink-0">
+              <RefreshCcw className="w-5 h-5" />
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Row 3: 2-Column Equal Analytics Cards (الإشتراكات + طلبات الاشتراكات) */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* Right Card: الإشتراكات (Standalone & Clean like Techrar) */}
         <div className={`${glassCardClass} p-5 flex flex-col justify-between gap-4 h-full`}>
@@ -841,86 +921,6 @@ export default function TechrarDashboardClient() {
           </div>
         </div>
       </div>
-
-      {/* Row 4: Separate Standalone Strip — مؤشرات التنبؤ والتجديد (مخصصة لحساب المخزون) */}
-      <section className="space-y-2.5 pt-2">
-        <div className="flex items-center gap-2 px-1">
-          <Boxes className="w-4 h-4 text-emerald-300 shrink-0" />
-          <h3 className="text-sm font-extrabold text-white/90">
-            مؤشرات التنبؤ والتجديد (مخصصة لحساب المخزون)
-          </h3>
-        </div>
-
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {/* تنتهي هذا الشهر */}
-          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
-            <div>
-              <div className="text-xs font-bold text-amber-200/85">تنتهي هذا الشهر</div>
-              <div
-                className="text-xl sm:text-2xl font-extrabold text-white font-mono mt-1 tabular-nums"
-                dir="ltr"
-                lang="en"
-              >
-                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.expiringThisMonth) : "—"}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-300 shrink-0">
-              <CalendarClock className="w-5 h-5" />
-            </div>
-          </div>
-
-          {/* الشهر القادم */}
-          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
-            <div>
-              <div className="text-xs font-bold text-sky-200/85">الشهر القادم</div>
-              <div
-                className="text-xl sm:text-2xl font-extrabold text-white font-mono mt-1 tabular-nums"
-                dir="ltr"
-                lang="en"
-              >
-                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.expiringNextMonth) : "—"}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-400/30 flex items-center justify-center text-sky-300 shrink-0">
-              <CalendarDays className="w-5 h-5" />
-            </div>
-          </div>
-
-          {/* جديد */}
-          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
-            <div>
-              <div className="text-xs font-bold text-emerald-200/85">جديد</div>
-              <div
-                className="text-xl sm:text-2xl font-extrabold text-emerald-300 font-mono mt-1 tabular-nums"
-                dir="ltr"
-                lang="en"
-              >
-                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.firstTimeCount) : "—"}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300 shrink-0">
-              <Sparkles className="w-5 h-5" />
-            </div>
-          </div>
-
-          {/* تجديد */}
-          <div className={`${glassCardClass} px-4 py-3.5 flex items-center justify-between gap-3`}>
-            <div>
-              <div className="text-xs font-bold text-violet-200/85">تجديد</div>
-              <div
-                className="text-xl sm:text-2xl font-extrabold text-violet-200 font-mono mt-1 tabular-nums"
-                dir="ltr"
-                lang="en"
-              >
-                {isLoading ? "..." : hasLiveSubscriptions ? fmtNum(summary?.renewalCount) : "—"}
-              </div>
-            </div>
-            <div className="w-10 h-10 rounded-xl bg-violet-500/15 border border-violet-400/30 flex items-center justify-center text-violet-300 shrink-0">
-              <RefreshCcw className="w-5 h-5" />
-            </div>
-          </div>
-        </div>
-      </section>
     </div>
   );
 }
