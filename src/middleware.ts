@@ -35,11 +35,12 @@ export const config = {
      * - /api/auth/* (NextAuth endpoints)
      * - /api/chat (AI Assistant chat endpoint)
      * - /api/cron/* (Scheduled Cron endpoints protected by CRON_SECRET)
+     * - /api/subscriptions/sync (Protected in route handler by Admin session or x-cron-secret)
      * - /_next/static (static chunks)
      * - /_next/image (image optimization)
      * - /manifest.json and /favicon.ico
      * - static files (.svg, .png, .jpg, .ico, .webmanifest, etc.)
      */
-    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|api/zahi-agent/telegram|_next/static|_next/image|favicon\\.ico|manifest\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)",
+    "/((?!login|delivery|api/auth|api/chat|api/cron|api/delivery|api/subscriptions/sync|api/zahi-agent/telegram|_next/static|_next/image|favicon\\.ico|manifest\\.json|.*\\.(?:svg|png|jpg|jpeg|gif|webp|ico|webmanifest)$).*)",
   ],
 };
